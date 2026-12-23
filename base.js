@@ -1,5 +1,5 @@
 /*
- * Моя база для Lampa. Версія 0.3
+ * Моя база для Lampa. Версія 0.4
  *
  * Файл складається з двох незалежних частин:
  *   1. СИНХРОНІЗАЦІЯ таймкодів між пристроями (потрібен свій сервер, див. README.md)
@@ -296,44 +296,185 @@
         load(url, function (text) { show(variants(text, url)); }, function () { show([]); });
     }
 
-    function open(card) {
-        var back = Lampa.Controller.enabled().name;
+    var STYLE = '<style id="my-videos-style">' +
+        '.mv{padding:1.5em}' +
+        '.mv__head{display:flex;gap:1.2em;align-items:flex-end;margin-bottom:1.4em}' +
+        '.mv__poster{width:8em;height:12em;flex-shrink:0;border-radius:.8em;object-fit:cover;background:linear-gradient(160deg,#2f6f6a,#1d2740)}' +
+        '.mv__title{font-size:2em;font-weight:700;line-height:1.15}' +
+        '.mv__info{opacity:.6;margin-top:.4em}' +
+        '.mv__tabs{display:flex;flex-wrap:wrap;gap:.6em;margin-bottom:1.1em}' +
+        '.mv__tab{padding:.45em 1.1em;border-radius:2em;background:rgba(255,255,255,.08)}' +
+        '.mv__tab.active{background:rgba(255,255,255,.25);font-weight:700}' +
+        '.mv__row{display:flex;gap:1em;align-items:center;padding:.9em 1em;margin-bottom:.6em;border-radius:.9em;background:rgba(255,255,255,.07)}' +
+        '.mv__num{width:2.6em;height:2.6em;flex-shrink:0;display:flex;align-items:center;justify-content:center;border-radius:50%;background:rgba(255,255,255,.12);font-weight:700}' +
+        '.mv__body{flex:1;min-width:0}' +
+        '.mv__name{font-size:1.15em;margin-bottom:.45em}' +
+        '.mv__row .time-line{display:block}.mv__row .time-line.hide{display:none}' +
+        '.mv__tab.focus,.mv__row.focus{background:#fff;color:#000}' +
+        '.mv__row.focus .mv__num{background:rgba(0,0,0,.1)}' +
+        '.mv__empty{opacity:.7}' +
+        '</style>';
+
+    // наш власний екран зі списком відео
+    function Screen(object) {
+        var self = this;
+        var card = object.movie;
+        var scroll = new Lampa.Scroll({ mask: true, over: true, step: 250 });
+        var html = $('<div></div>');
+        var body = $('<div class="mv"></div>');
+        var tabs = $('<div class="mv__tabs"></div>');
+        var rows = $('<div></div>');
+        var last = null;
+        var alive = true;
         var name = card.title || card.name;
 
-        // ?t=... щоб зміни у films.json підхоплювались одразу
-        load(LIST_URL + '?t=' + Date.now(), function (text) {
-            var list, entry;
+        // пульт, миша й дотик: прокручуємо список до вибраного елемента
+        function selectable(element, enter) {
+            element.on('hover:focus', function () {
+                last = element[0];
+                scroll.update(element, true);
+            });
+            element.on('hover:enter', enter);
+            return element;
+        }
 
-            try { list = JSON.parse(text); }
-            catch (e) { return Lampa.Noty.show('Помилка у films.json: перевірте коми та лапки'); }
+        function header() {
+            var head = $('<div class="mv__head"></div>');
+            var year = String(card.release_date || card.first_air_date || '').slice(0, 4);
+            var poster = card.poster_path ? Lampa.TMDB.image('t/p/w300' + card.poster_path) : card.img;
+            var image = $('<img class="mv__poster">');
+            var text = $('<div></div>');
 
-            entry = find(list, card);
-            if (!entry) return Lampa.Noty.show('Цього тайтлу немає у films.json');
+            if (poster) image.attr('src', poster);
+            text.append($('<div class="mv__title"></div>').text(name));
+            text.append($('<div class="mv__info"></div>').text([year, card.original_title || card.original_name].filter(Boolean).join(' · ')));
+            head.append(image).append(text);
+            body.append(head);
+        }
 
-            if (!entry.episodes) return chooseQuality(name, entry.url, timeline(card), back);
+        function row(number, title, url, time, playTitle) {
+            var element = $('<div class="mv__row selector"><div class="mv__num"></div><div class="mv__body"><div class="mv__name"></div></div></div>');
+
+            element.find('.mv__num').text(number);
+            element.find('.mv__name').text(title);
+            // смужка прогресу від самої Lampa: оновлюється після перегляду
+            element.find('.mv__body').append(Lampa.Timeline.render(time));
+
+            selectable(element, function () {
+                chooseQuality(playTitle, url, Lampa.Timeline.view(time.hash, Lampa.Timeline.link(card, time.season, time.episode)), 'content');
+            });
+            rows.append(element);
+        }
+
+        function season(episodes, number) {
+            rows.empty();
+            tabs.find('.mv__tab').removeClass('active').filter('[data-season="' + number + '"]').addClass('active');
+
+            episodes.filter(function (ep) { return ep.season === number; }).forEach(function (ep) {
+                var title = ep.title || 'Серія ' + ep.episode;
+                row(ep.episode, title, ep.url, timeline(card, ep.season, ep.episode), name + ' · ' + title);
+            });
+        }
+
+        function fill(entry) {
+            if (!entry.episodes) return row('▶', 'Дивитись', entry.url, timeline(card), name);
 
             var episodes = entry.episodes.slice().sort(function (a, b) {
                 return a.season - b.season || a.episode - b.episode;
             });
+            var seasons = [];
 
-            var items = episodes.map(function (ep) {
-                var time = timeline(card, ep.season, ep.episode);
+            episodes.forEach(function (ep) {
+                if (seasons.indexOf(ep.season) < 0) seasons.push(ep.season);
+            });
 
-                return {
-                    title: 'Сезон ' + ep.season + ', серія ' + ep.episode,
-                    subtitle: time.percent ? 'Переглянуто ' + time.percent + '%' : '',
-                    url: ep.url,
-                    time: time
+            seasons.forEach(function (number) {
+                var tab = $('<div class="mv__tab selector"></div>').text('Сезон ' + number).attr('data-season', number);
+
+                tabs.append(selectable(tab, function () {
+                    season(episodes, number);
+                    self.start();
+                }));
+            });
+
+            season(episodes, seasons[0]);
+        }
+
+        function ready(message) {
+            if (!alive) return;
+            if (message) rows.append($('<div class="mv__empty"></div>').text(message));
+            self.activity.loader(false);
+            self.activity.toggle();
+        }
+
+        this.create = function () {
+            if (!$('#my-videos-style').length) $('head').append(STYLE);
+
+            header();
+            body.append(tabs).append(rows);
+            scroll.minus();
+            scroll.append(body);
+            html.append(scroll.render());
+            this.activity.loader(true);
+
+            // ?t=... щоб зміни у films.json підхоплювались одразу
+            load(LIST_URL + '?t=' + Date.now(), function (text) {
+                var list, entry;
+
+                if (!alive) return;
+                try { list = JSON.parse(text); }
+                catch (e) { return ready('Помилка у films.json: перевірте коми та лапки'); }
+
+                entry = find(list, card);
+                if (!entry) return ready('Цього тайтлу поки немає у films.json');
+
+                fill(entry);
+                ready();
+            }, function () {
+                ready('Не вдалося завантажити films.json');
+            });
+        };
+
+        this.start = function () {
+            function move(direction, otherwise) {
+                return function () {
+                    if (Navigator.canmove(direction)) Navigator.move(direction);
+                    else if (otherwise) Lampa.Controller.toggle(otherwise);
                 };
-            });
+            }
 
-            select(name, items, back, function (item) {
-                chooseQuality(name + ' · ' + item.title, item.url, item.time, back);
+            Lampa.Controller.add('content', {
+                toggle: function () {
+                    Lampa.Controller.collectionSet(scroll.render());
+                    Lampa.Controller.collectionFocus(last, scroll.render());
+                },
+                left: move('left', 'menu'),
+                right: move('right'),
+                up: move('up', 'head'),
+                down: move('down'),
+                back: function () { Lampa.Activity.backward(); }
             });
-        }, function () {
-            Lampa.Noty.show('Не вдалося завантажити films.json');
-        });
+            Lampa.Controller.toggle('content');
+        };
+
+        this.render = function () { return html; };
+        this.pause = function () {};
+        this.stop = function () {};
+        this.destroy = function () {
+            alive = false;
+            scroll.destroy();
+            html.remove();
+        };
     }
+
+    function open(card) {
+        Lampa.Activity.push({ url: '', title: 'Мої відео', component: 'my_videos', movie: card, page: 1 });
+    }
+
+    function register() { Lampa.Component.add('my_videos', Screen); }
+
+    if (window.appready) register();
+    else Lampa.Listener.follow('app', function (e) { if (e.type === 'ready') register(); });
 
     // Lampa повідомляє, що картка відкрилась: додаємо свою кнопку
     Lampa.Listener.follow('full', function (e) {
