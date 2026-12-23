@@ -15,14 +15,18 @@ export default {
         if (!env.KEY || request.headers.get('Authorization') !== 'Bearer ' + env.KEY)
             return reply({ error: 'unauthorized' }, 401);
 
-        if (new URL(request.url).pathname !== '/timeline') return reply({ error: 'not found' }, 404);
+        const url = new URL(request.url);
+        if (url.pathname !== '/timeline') return reply({ error: 'not found' }, 404);
+
+        let profile = (url.searchParams.get('profile') || '').slice(0, 40);
 
         await env.DB.prepare(
-            'CREATE TABLE IF NOT EXISTS timeline (hash TEXT PRIMARY KEY, updated INTEGER NOT NULL, data TEXT NOT NULL)'
+            'CREATE TABLE IF NOT EXISTS progress (profile TEXT NOT NULL, hash TEXT NOT NULL, updated INTEGER NOT NULL, ' +
+            'data TEXT NOT NULL, PRIMARY KEY (profile, hash))'
         ).run();
 
         if (request.method === 'GET') {
-            const { results } = await env.DB.prepare('SELECT data FROM timeline').all();
+            const { results } = await env.DB.prepare('SELECT data FROM progress WHERE profile = ?1').bind(profile || 'main').all();
             return reply({ items: results.map(row => JSON.parse(row.data)) });
         }
 
@@ -30,17 +34,19 @@ export default {
             let body;
             try { body = await request.json(); } catch { return reply({ error: 'bad json' }, 400); }
 
+            profile = profile || String((body && body.profile) || 'main').slice(0, 40);
+
             const items = (Array.isArray(body && body.items) ? body.items : [])
                 .filter(i => i && i.hash && Number.isFinite(i.updated))
                 .slice(0, 200);
 
             // новіший запис перемагає
             const insert = env.DB.prepare(
-                'INSERT INTO timeline (hash, updated, data) VALUES (?1, ?2, ?3) ' +
-                'ON CONFLICT(hash) DO UPDATE SET updated = ?2, data = ?3 WHERE ?2 > timeline.updated'
+                'INSERT INTO progress (profile, hash, updated, data) VALUES (?1, ?2, ?3, ?4) ' +
+                'ON CONFLICT(profile, hash) DO UPDATE SET updated = ?3, data = ?4 WHERE ?3 > progress.updated'
             );
             if (items.length)
-                await env.DB.batch(items.map(i => insert.bind(String(i.hash), i.updated, JSON.stringify(i))));
+                await env.DB.batch(items.map(i => insert.bind(profile, String(i.hash), i.updated, JSON.stringify(i))));
 
             return reply({ saved: items.length });
         }
