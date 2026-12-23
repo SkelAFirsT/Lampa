@@ -6,17 +6,20 @@
 
     var PLUGIN_ID = 'my_family_lampa';
 
-    // 1. ТВОЇ ДЖЕРЕЛА — легко додавати, вимикати або змінювати хости
+    // 1. ДЖЕРЕЛА — легко додавати, вимикати або змінювати хости
     var SOURCES = [
         { id: 'uaserials', name: 'UASerials', host: 'https://uaserials.my', enabled: true },
         { id: 'uaflix',    name: 'UAFlix',    host: 'https://uafix.net',    enabled: true, linkRe: /^\/(?!page\/|tags\/|xfsearch\/|user\/|index)[a-z-]+\/[a-z0-9-]+\/$/ },
         { id: 'eneyida',   name: 'Eneyida',   host: 'https://eneyida.tv',   enabled: true },
         { id: 'uafilm',    name: 'UAFilm',    host: 'https://klonua.com',   enabled: true },
         { id: 'kinotron',  name: 'Kinotron',  host: 'https://kinotron.tv',  enabled: false },
-        { id: 'anitube',   name: 'AniTube',   host: 'https://anitube.in.ua',enabled: true, anime: true },
+        { id: 'anitube',   name: 'AniTube',   host: 'https://anitube.in.ua', enabled: true, anime: true },
         { id: 'animeua',   name: 'AnimeUA',   host: 'https://animeua.club', enabled: true, anime: true },
         { id: 'animesvit', name: 'AnimeSvit', host: 'https://animesvit.tv', enabled: true, anime: true }
     ];
+
+    var ICON_BTN = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"><path fill="currentColor" d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm-2 14.5v-9l7 4.5-7 4.5Z"/></svg>';
+    var ICON_SETTINGS = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M8 12h8M12 8v8"/></svg>';
 
     /* ===================== CUB-АКАУНТ / ПРОФІЛЬ ===================== */
     function readJsonStorage(key, fallback) {
@@ -53,6 +56,7 @@
     }
 
     function markViewed(key) {
+        if (!key) return;
         var list = readJsonStorage(viewedKey(), []);
         if (!Array.isArray(list)) list = [];
         if (list.indexOf(key) === -1) {
@@ -63,6 +67,7 @@
     }
 
     function isViewed(key) {
+        if (!key) return false;
         var list = readJsonStorage(viewedKey(), []);
         return Array.isArray(list) && list.indexOf(key) !== -1;
     }
@@ -200,6 +205,10 @@
         }
     }
 
+    function normalizeQuery(s) {
+        return String(s || '').replace(/\s*[([][^)\]]*[)\]]\s*/g, ' ').replace(/\s+/g, ' ').trim();
+    }
+
     function parseSearchHtml(html, host, source) {
         var found = {};
         var re = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
@@ -218,18 +227,38 @@
         return Object.keys(found).map(function (k) { return found[k]; });
     }
 
-    function searchSource(source, query, done) {
+    function searchSource(source, queries, done) {
         var host = String(Lampa.Storage.get('my_host_' + source.id, '') || source.host).replace(/\/+$/, '');
-        var body = 'do=search&subaction=search&search_start=0&full_search=0&result_from=1&story=' + encodeURIComponent(query);
+        var list = (queries || []).filter(Boolean);
+        if (!list.length) return done([]);
 
-        fetchText(host + '/index.php?do=search', {
-            body: body,
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' }
-        }, function (html) {
-            done(parseSearchHtml(html, host, source));
-        }, function () {
-            done([]);
-        });
+        var idx = 0;
+        var collected = {};
+
+        function next() {
+            if (idx >= list.length) {
+                return done(Object.keys(collected).map(function (k) { return collected[k]; }));
+            }
+            var q = list[idx++];
+            var body = 'do=search&subaction=search&search_start=0&full_search=0&result_from=1&story=' + encodeURIComponent(q);
+
+            fetchText(host + '/index.php?do=search', {
+                body: body,
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' }
+            }, function (html) {
+                parseSearchHtml(html, host, source).forEach(function (it) {
+                    if (!collected[it.url]) collected[it.url] = it;
+                });
+                if (Object.keys(collected).length >= 5) {
+                    return done(Object.keys(collected).map(function (k) { return collected[k]; }));
+                }
+                next();
+            }, function () {
+                next();
+            });
+        }
+
+        next();
     }
 
     function resolveAshdi(url, pageUrl, done) {
@@ -305,11 +334,13 @@
         var key = episode ? [season, season > 10 ? ':' : '', episode, base].join('') : base;
         var hash = (Lampa.Utils && Lampa.Utils.hash) ? Lampa.Utils.hash(key) : key;
         var link = (Lampa.Timeline && Lampa.Timeline.link) ? Lampa.Timeline.link(movie, season, episode) : '';
-        return { hash: hash, view: Lampa.Timeline.view(hash, link) };
+        var view = (Lampa.Timeline && Lampa.Timeline.view) ? Lampa.Timeline.view(hash, link) : null;
+        return { hash: hash, view: view };
     }
 
     function buildPlayerItem(title, stream, tl) {
-        var item = { title: title, url: stream.url, timeline: tl.view };
+        var item = { title: title, url: stream.url };
+        if (tl && tl.view) item.timeline = tl.view;
         if (isAshdi(stream.url) && !isAndroidApp()) item.hls_type = 'native';
         return item;
     }
@@ -338,7 +369,8 @@
                     var chosenStream = { url: q.url, isAshdi: stream.isAshdi };
                     var list = playlist ? playlist.map(function (p, idx) {
                         if (idx !== 0) return p;
-                        var nextItem = { title: p.title, url: q.url, timeline: p.timeline };
+                        var nextItem = { title: p.title, url: q.url };
+                        if (p.timeline) nextItem.timeline = p.timeline;
                         if (isAshdi(q.url) && !isAndroidApp()) nextItem.hls_type = 'native';
                         return nextItem;
                     }) : [buildPlayerItem(title, chosenStream, tl)];
@@ -369,22 +401,37 @@
             html.append(scroll.render());
             self.activity.loader(true);
 
-            var query = movie.title || movie.name || movie.original_title || movie.original_name || '';
+            var queries = [];
+            [movie.title, movie.name, movie.original_title, movie.original_name].forEach(function (t) {
+                var n = normalizeQuery(t);
+                if (n && queries.indexOf(n) === -1) queries.push(n);
+            });
+
+            var isAnime = false;
+            var genres = (movie.genre_ids || []).concat((movie.genres || []).map(function (g) { return g && g.id; }));
+            if (genres.indexOf(16) >= 0 || String(movie.original_language || '').toLowerCase() === 'ja') isAnime = true;
+
             var activeSources = SOURCES.filter(function (s) {
                 var v = Lampa.Storage.get('my_src_' + s.id, s.enabled);
                 return v !== false && v !== 'false';
             });
+
+            if (!isAnime) {
+                var nonAnime = activeSources.filter(function (s) { return !s.anime; });
+                if (nonAnime.length) activeSources = nonAnime;
+            }
 
             var results = [];
             var left = activeSources.length;
             if (!left) {
                 self.activity.loader(false);
                 scroll.append($('<div style="padding:2em">Усі джерела вимкнено в налаштуваннях</div>'));
+                self.activity.toggle();
                 return html;
             }
 
             activeSources.forEach(function (src) {
-                searchSource(src, query, function (items) {
+                searchSource(src, queries, function (items) {
                     items.forEach(function (it) { it.sourceName = src.name; results.push(it); });
                     if (--left === 0) renderResults(results);
                 });
@@ -393,10 +440,14 @@
             function renderResults(list) {
                 scroll.clear();
                 var body = $('<div style="padding:1.5em"></div>');
-                body.append($('<div style="font-size:1.4em;margin-bottom:1em">CUB: ' + getCubProfileKey() + ' · Знайдено: ' + list.length + '</div>'));
+                var heading = movie.title || movie.name || movie.original_title || movie.original_name || 'Пошук';
+                var year = String(movie.release_date || movie.first_air_date || '').slice(0, 4);
+
+                body.append($('<div style="font-size:1.4em;font-weight:700;margin-bottom:.3em">' + heading + (year ? ' (' + year + ')' : '') + '</div>'));
+                body.append($('<div style="opacity:.7;margin-bottom:1.1em">Профіль CUB: ' + getCubProfileKey() + ' · Знайдено: ' + list.length + '</div>'));
 
                 if (!list.length) {
-                    body.append($('<div>Нічого не знайдено</div>'));
+                    body.append($('<div style="padding:1.5em;opacity:.75">Нічого не знайдено на активних джерелах. Спробуйте змінити дзеркало або увімкнути проксі в налаштуваннях.</div>'));
                 }
 
                 list.forEach(function (item) {
@@ -404,11 +455,11 @@
                     row.append($('<div style="font-weight:700"></div>').text(item.title));
                     row.append($('<div style="opacity:.7;font-size:.9em"></div>').text(item.sourceName + ' · ' + item.url));
                     row.on('hover:enter', function () {
-                        Lampa.Loading.start(function () { Lampa.Loading.stop(); });
+                        if (Lampa.Loading && Lampa.Loading.start) Lampa.Loading.start(function () { Lampa.Loading.stop(); });
                         fetchText(item.url, {}, function (pageHtml) {
-                            Lampa.Loading.stop();
+                            if (Lampa.Loading && Lampa.Loading.stop) Lampa.Loading.stop();
                             var streams = extractStreamsFromPage(pageHtml, item.url);
-                            if (!streams.length) return Lampa.Noty.show('Потоків не знайдено');
+                            if (!streams.length) return Lampa.Noty.show('Потоків не знайдено на сторінці');
 
                             var tl = timelineFor(movie);
 
@@ -430,9 +481,9 @@
                                     };
 
                                     if (chosen.isAshdi && !/\.m3u8(\?|$)/i.test(chosen.url)) {
-                                        Lampa.Loading.start(function () { Lampa.Loading.stop(); });
+                                        if (Lampa.Loading && Lampa.Loading.start) Lampa.Loading.start(function () { Lampa.Loading.stop(); });
                                         resolveAshdi(chosen.url, item.url, function (resolved) {
-                                            Lampa.Loading.stop();
+                                            if (Lampa.Loading && Lampa.Loading.stop) Lampa.Loading.stop();
                                             proceed(resolved);
                                         });
                                     } else {
@@ -442,7 +493,7 @@
                                 onBack: function () { Lampa.Controller.toggle(back); }
                             });
                         }, function () {
-                            Lampa.Loading.stop();
+                            if (Lampa.Loading && Lampa.Loading.stop) Lampa.Loading.stop();
                             Lampa.Noty.show('Не вдалося відкрити сторінку джерела');
                         });
                     });
@@ -480,7 +531,7 @@
         Lampa.SettingsApi.addComponent({
             component: PLUGIN_ID,
             name: 'Мій парсер (UA)',
-            icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M8 12h8M12 8v8"/></svg>'
+            icon: ICON_SETTINGS
         });
 
         Lampa.SettingsApi.addParam({
@@ -500,6 +551,14 @@
                 component: PLUGIN_ID,
                 param: { name: 'my_src_' + src.id, type: 'trigger', default: src.enabled },
                 field: { name: src.name, description: src.host }
+            });
+        });
+
+        SOURCES.forEach(function (src) {
+            Lampa.SettingsApi.addParam({
+                component: PLUGIN_ID,
+                param: { name: 'my_host_' + src.id, type: 'input', values: '', default: '' },
+                field: { name: 'Дзеркало ' + src.name, description: 'За замовчуванням: ' + src.host }
             });
         });
 
@@ -524,6 +583,35 @@
             param: { name: 'my_proxy_url', type: 'input', values: '', default: '' },
             field: { name: 'Свій проксі-сервер (опціонально)', description: 'Наприклад, твій Cloudflare Worker' }
         });
+    }
+
+    function addCardButton(e) {
+        var render = e.object && e.object.activity && e.object.activity.render ? e.object.activity.render() : null;
+        if (!render || !render.length) return;
+        if (render.find('.my-family-btn').length) return;
+
+        var btn = $('<div class="full-start__button selector my-family-btn">' + ICON_BTN + '<span>Мій UA</span></div>');
+        btn.on('hover:enter', function () {
+            Lampa.Activity.push({
+                url: '',
+                title: 'Мій UA (' + getCubProfileKey() + ')',
+                component: 'my_family_parser',
+                movie: e.data.movie,
+                page: 1
+            });
+        });
+
+        var torrent = render.find('.view--torrent');
+        if (torrent.length) {
+            torrent.before(btn);
+        } else {
+            var box = render.find('.full-start-new__buttons, .full-start__buttons').first();
+            if (box.length) box.append(btn);
+        }
+
+        if (Lampa.Controller && Lampa.Controller.enabled && Lampa.Controller.enabled().name === 'full_start') {
+            Lampa.Controller.toggle('full_start');
+        }
     }
 
     function start() {
@@ -551,21 +639,7 @@
         }
 
         Lampa.Listener.follow('full', function (e) {
-            if (e.type !== 'complite') return;
-            var box = e.object.activity.render().find('.full-start-new__buttons, .full-start__buttons').first();
-            if (!box.length || box.find('.my-family-btn').length) return;
-
-            var btn = $('<div class="full-start__button selector my-family-btn"><span>Мій UA</span></div>');
-            btn.on('hover:enter', function () {
-                Lampa.Activity.push({
-                    url: '',
-                    title: 'Мій UA (' + getCubProfileKey() + ')',
-                    component: 'my_family_parser',
-                    movie: e.data.movie,
-                    page: 1
-                });
-            });
-            box.append(btn);
+            if (e.type === 'complite') addCardButton(e);
         });
     }
 
