@@ -1,328 +1,576 @@
-/*
- * Моя база для Lampa. Версія 0.2
- *
- * Файл складається з двох незалежних частин:
- *   1. СИНХРОНІЗАЦІЯ таймкодів між пристроями (потрібен свій сервер, див. README.md)
- *   2. МОЇ ВІДЕО: кнопка в картці фільму чи серіалу, відео беруться з films.json
- */
-
-/* ===================== 1. СИНХРОНІЗАЦІЯ ===================== */
 (function () {
     'use strict';
 
-    if (window.my_sync_started) return;
-    window.my_sync_started = true;
+    if (window.my_lampa_family_loaded) return;
+    window.my_lampa_family_loaded = true;
 
-    var DELAY = 60000;          // як часто відправляти під час перегляду
-    var queue = {};             // hash -> запис, який ще не відправлено
-    var known = {};             // hash -> updated, який уже є на сервері
-    var timer = null;
-    var busy = false;
+    var PLUGIN_ID = 'my_family_lampa';
 
-    function setting(name) {
-        return String(Lampa.Storage.get(name, '') || '').trim();
+    // 1. ТВОЇ ДЖЕРЕЛА — легко додавати, вимикати або змінювати хости
+    var SOURCES = [
+        { id: 'uaserials', name: 'UASerials', host: 'https://uaserials.my', enabled: true },
+        { id: 'uaflix',    name: 'UAFlix',    host: 'https://uafix.net',    enabled: true, linkRe: /^\/(?!page\/|tags\/|xfsearch\/|user\/|index)[a-z-]+\/[a-z0-9-]+\/$/ },
+        { id: 'eneyida',   name: 'Eneyida',   host: 'https://eneyida.tv',   enabled: true },
+        { id: 'uafilm',    name: 'UAFilm',    host: 'https://klonua.com',   enabled: true },
+        { id: 'kinotron',  name: 'Kinotron',  host: 'https://kinotron.tv',  enabled: false },
+        { id: 'anitube',   name: 'AniTube',   host: 'https://anitube.in.ua',enabled: true, anime: true },
+        { id: 'animeua',   name: 'AnimeUA',   host: 'https://animeua.club', enabled: true, anime: true },
+        { id: 'animesvit', name: 'AnimeSvit', host: 'https://animesvit.tv', enabled: true, anime: true }
+    ];
+
+    /* ===================== CUB-АКАУНТ / ПРОФІЛЬ ===================== */
+    function readJsonStorage(key, fallback) {
+        var raw = Lampa.Storage.get(key, null);
+        if (raw == null) return fallback;
+        if (typeof raw === 'string') {
+            try { return JSON.parse(raw); } catch (e) { return fallback; }
+        }
+        return raw;
     }
 
-    function ready() {
-        return setting('my_sync_url') && setting('my_sync_key');
+    function getCubProfileKey() {
+        var candidates = [
+            readJsonStorage('account', null),
+            readJsonStorage('cub_account', null),
+            readJsonStorage('account_use', null)
+        ];
+
+        for (var i = 0; i < candidates.length; i++) {
+            var acc = candidates[i];
+            if (!acc || typeof acc !== 'object') continue;
+            var profile = acc.profile || acc.user || acc;
+            var id = profile.id || profile.email || profile.login || acc.id || '';
+            var pid = profile.profile_id || acc.profile_id || '';
+            if (id) return String(id) + (pid ? ':' + String(pid) : '');
+        }
+
+        var manual = String(Lampa.Storage.get('my_cub_fallback_key', '') || '').trim();
+        return manual || 'default';
     }
 
-    function request(method, path, body, done, fail) {
+    function viewedKey() {
+        return 'my_viewed_' + getCubProfileKey();
+    }
+
+    function markViewed(key) {
+        var list = readJsonStorage(viewedKey(), []);
+        if (!Array.isArray(list)) list = [];
+        if (list.indexOf(key) === -1) {
+            list.push(key);
+            if (list.length > 3000) list = list.slice(-3000);
+            Lampa.Storage.set(viewedKey(), list);
+        }
+    }
+
+    function isViewed(key) {
+        var list = readJsonStorage(viewedKey(), []);
+        return Array.isArray(list) && list.indexOf(key) !== -1;
+    }
+
+    /* ===================== СИНХРОНІЗАЦІЯ (БЕЗ ТЕЛЕМЕТРІЇ) ===================== */
+    var syncQueue = {};
+    var syncTimer = null;
+
+    function syncReady() {
+        var url = String(Lampa.Storage.get('my_sync_url', '') || '').trim();
+        var key = String(Lampa.Storage.get('my_sync_key', '') || '').trim();
+        return !!(url && key);
+    }
+
+    function syncRequest(method, path, body, done, fail) {
+        var base = String(Lampa.Storage.get('my_sync_url', '') || '').trim().replace(/\/+$/, '');
+        var token = String(Lampa.Storage.get('my_sync_key', '') || '').trim();
         var xhr = new XMLHttpRequest();
-        xhr.open(method, setting('my_sync_url').replace(/\/+$/, '') + path, true);
+        xhr.open(method, base + path, true);
         xhr.timeout = 15000;
-        xhr.setRequestHeader('Authorization', 'Bearer ' + setting('my_sync_key'));
+        xhr.setRequestHeader('Authorization', 'Bearer ' + token);
         if (body) xhr.setRequestHeader('Content-Type', 'application/json');
         xhr.onload = function () {
-            var data;
             if (xhr.status !== 200) return fail(xhr.status);
-            try { data = JSON.parse(xhr.responseText); } catch (e) { return fail('json'); }
-            done(data);
+            try { done(JSON.parse(xhr.responseText)); } catch (e) { fail('json'); }
         };
         xhr.onerror = xhr.ontimeout = function () { fail('network'); };
         xhr.send(body ? JSON.stringify(body) : null);
     }
 
-    function remember(hash, road) {
-        if (!road || typeof road !== 'object' || !road.updated) return;
-        if (known[hash] >= road.updated) return;
+    function syncPush() {
+        clearTimeout(syncTimer);
+        syncTimer = null;
+        if (!syncReady()) return;
 
-        var item = { hash: String(hash) };
-        ['percent', 'time', 'duration', 'updated', 'card', 'season', 'episode'].forEach(function (k) {
-            if (typeof road[k] !== 'undefined') item[k] = road[k];
+        var keys = Object.keys(syncQueue);
+        if (!keys.length) return;
+
+        var items = keys.map(function (k) { return syncQueue[k]; });
+        syncQueue = {};
+
+        syncRequest('POST', '/timeline', {
+            profile: getCubProfileKey(),
+            items: items
+        }, function () {}, function () {
+            items.forEach(function (it) { syncQueue[it.hash] = it; });
         });
-        queue[hash] = item;
     }
 
-    function schedule() {
-        if (!timer) timer = setTimeout(push, DELAY);
-    }
-
-    function push(after) {
-        clearTimeout(timer);
-        timer = null;
-
-        var keys = Object.keys(queue).slice(0, 200);
-        if (!ready() || busy || !keys.length) {
-            if (after) after();
+    function syncPull(notify) {
+        if (!syncReady()) {
+            if (notify && Lampa.Noty) Lampa.Noty.show('Вкажіть адресу сервера та ключ синхронізації');
             return;
         }
-
-        var items = keys.map(function (k) { return queue[k]; });
-        busy = true;
-
-        request('POST', '/timeline', { items: items }, function () {
-            busy = false;
+        var profile = getCubProfileKey();
+        syncRequest('GET', '/timeline?profile=' + encodeURIComponent(profile), null, function (data) {
+            var items = (data && data.items) || [];
+            var local = (Lampa.Timeline && Lampa.Timeline.filename) ? readJsonStorage(Lampa.Timeline.filename(), {}) : {};
             items.forEach(function (item) {
-                known[item.hash] = item.updated;
-                if (queue[item.hash] === item) delete queue[item.hash];
+                var old = local[item.hash];
+                if (old && old.updated >= item.updated) return;
+                item.received = true;
+                if (Lampa.Timeline && Lampa.Timeline.update) Lampa.Timeline.update(item);
             });
-            if (Object.keys(queue).length) push(after);
-            else if (after) after();
+            if (notify && Lampa.Noty) Lampa.Noty.show('Синхронізовано (' + profile + ')');
+        }, function (code) {
+            if (notify && Lampa.Noty) Lampa.Noty.show('Помилка синхронізації: ' + code);
+        });
+    }
+
+    /* ===================== МЕРЕЖА, ASHDI ТА ПАРСИНГ ===================== */
+    function isAndroidApp() {
+        try {
+            return typeof window.AndroidJS !== 'undefined' || !!(Lampa.Platform && Lampa.Platform.is && Lampa.Platform.is('android'));
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function isAshdi(url) {
+        return /^https?:\/\/([a-z0-9-]+\.)*ashdi\.vip\//i.test(String(url || ''));
+    }
+
+    function decodeEntities(s) {
+        return String(s || '').replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, function (m, e) {
+            if (e[0] === '#') {
+                var code = (e[1] === 'x' || e[1] === 'X') ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+                return isFinite(code) ? String.fromCharCode(code) : m;
+            }
+            var map = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+            return map[e.toLowerCase()] || m;
+        });
+    }
+
+    function stripTags(s) {
+        return decodeEntities(String(s || '').replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim();
+    }
+
+    function absUrl(href, host) {
+        if (!href) return '';
+        href = decodeEntities(String(href).trim());
+        if (href.indexOf('//') === 0) return 'https:' + href;
+        if (/^https?:\/\//i.test(href)) return href;
+        return host.replace(/\/+$/, '') + '/' + href.replace(/^\/+/, '');
+    }
+
+    function fetchText(url, opts, done, fail) {
+        opts = opts || {};
+        var proxy = String(Lampa.Storage.get('my_proxy_url', '') || '').trim().replace(/\/+$/, '');
+        var useProxy = !!(opts.useProxy && proxy);
+        var target = useProxy
+            ? (proxy + '/proxy?url=' + encodeURIComponent(url) + (opts.referer ? '&referer=' + encodeURIComponent(opts.referer) : ''))
+            : url;
+
+        var net = new Lampa.Reguest();
+        net.timeout(15000);
+        var headers = opts.headers || {};
+        if (opts.referer) headers.Referer = opts.referer;
+
+        var onOk = function (res) {
+            done(typeof res === 'string' ? res : JSON.stringify(res || ''));
+        };
+        var onFail = function (err) {
+            if (console && console.warn) console.warn('[my-lampa] fetch fail:', url, err);
+            if (!useProxy && proxy) {
+                return fetchText(url, { referer: opts.referer, headers: headers, body: opts.body, useProxy: true }, done, fail);
+            }
+            fail(err);
+        };
+
+        if (typeof net['native'] === 'function' && !useProxy) {
+            net['native'](target, onOk, onFail, opts.body || false, { dataType: 'text', headers: headers });
+        } else {
+            net.silent(target, onOk, onFail, opts.body || false, { dataType: 'text', headers: headers });
+        }
+    }
+
+    function parseSearchHtml(html, host, source) {
+        var found = {};
+        var re = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+        var m;
+        while ((m = re.exec(html))) {
+            var hrefMatch = m[1].match(/\shref\s*=\s*["']([^"']+)["']/i);
+            if (!hrefMatch) continue;
+            var url = absUrl(hrefMatch[1], host);
+            if (!/\/(\d+)-[^/]*\.html$/i.test(url)) continue;
+            if (source.linkRe && !source.linkRe.test(url.replace(/^https?:\/\/[^/]+/, ''))) continue;
+
+            var title = stripTags(m[2]);
+            if (!title || title.length < 2) continue;
+            if (!found[url]) found[url] = { url: url, title: title, source: source.id };
+        }
+        return Object.keys(found).map(function (k) { return found[k]; });
+    }
+
+    function searchSource(source, query, done) {
+        var host = String(Lampa.Storage.get('my_host_' + source.id, '') || source.host).replace(/\/+$/, '');
+        var body = 'do=search&subaction=search&search_start=0&full_search=0&result_from=1&story=' + encodeURIComponent(query);
+
+        fetchText(host + '/index.php?do=search', {
+            body: body,
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' }
+        }, function (html) {
+            done(parseSearchHtml(html, host, source));
         }, function () {
-            busy = false;
-            schedule();
-            if (after) after();
+            done([]);
         });
     }
 
-    function apply(items) {
-        var local = Lampa.Storage.get(Lampa.Timeline.filename(), {});
+    function resolveAshdi(url, pageUrl, done) {
+        var direct = String(Lampa.Storage.get('my_ashdi_direct', true)) !== 'false';
+        var referer = pageUrl || 'https://ashdi.vip/';
 
-        items.forEach(function (item) {
-            var old = local[item.hash];
-            known[item.hash] = item.updated;
-            if (old && old.updated >= item.updated) return;
-            item.received = true;   // щоб Lampa не вважала це новим переглядом
-            Lampa.Timeline.update(item);
+        fetchText(url, { referer: referer, useProxy: !direct }, function (text) {
+            var m3u8 = (text.match(/https?:\/\/[^\s"'<>]+\.m3u8(?:\?[^\s"'<>]*)?/i) || [])[0];
+            if (m3u8) {
+                done({ title: 'Ashdi (HLS)', url: m3u8, isAshdi: true });
+            } else {
+                done({ title: 'Ashdi (плеєр)', url: url, isAshdi: true });
+            }
+        }, function (err) {
+            if (console && console.warn) console.warn('[my-lampa] ashdi resolve failed:', url, err);
+            done({ title: 'Ashdi (плеєр)', url: url, isAshdi: true });
         });
     }
 
-    // спочатку забираємо з сервера, потім віддаємо те, чого там немає
-    function sync(notify) {
-        if (!ready()) {
-            if (notify) Lampa.Noty.show('Вкажіть адресу сервера та ключ');
-            return;
+    function extractStreamsFromPage(html, host) {
+        var streams = [];
+        var iframeRe = /<iframe\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/gi;
+        var m;
+        while ((m = iframeRe.exec(html))) {
+            var src = absUrl(m[1], host);
+            if (/youtube|youtu\.be|trailer/i.test(src)) continue;
+            var ashdi = isAshdi(src);
+            streams.push({
+                title: ashdi ? 'Ashdi' : ('Плеєр (' + src.replace(/^https?:\/\//, '').split('/')[0] + ')'),
+                url: src,
+                isAshdi: ashdi
+            });
         }
 
-        request('GET', '/timeline', null, function (data) {
-            apply(data.items || []);
+        var fileRe = /https?:\/\/[^\s"'<>]+\.(?:m3u8|mp4)(?:\?[^\s"'<>]*)?/gi;
+        var seen = {};
+        while ((m = fileRe.exec(html))) {
+            if (!seen[m[0]]) {
+                seen[m[0]] = true;
+                var ashdiFile = isAshdi(m[0]);
+                streams.push({
+                    title: (ashdiFile ? 'Ashdi · ' : '') + (/\.m3u8/i.test(m[0]) ? 'HLS (Авто)' : 'MP4'),
+                    url: m[0],
+                    isAshdi: ashdiFile
+                });
+            }
+        }
+        return streams;
+    }
 
-            var local = Lampa.Storage.get(Lampa.Timeline.filename(), {});
-            Object.keys(local).forEach(function (hash) { remember(hash, local[hash]); });
+    function parseHlsVariants(text, baseUrl, done) {
+        if (/#EXT-X-MEDIA:.*TYPE=AUDIO.*URI=/.test(text)) return done([]);
+        var lines = text.split(/\r?\n/);
+        var byHeight = {};
+        for (var i = 0; i < lines.length; i++) {
+            var m = /^#EXT-X-STREAM-INF:.*RESOLUTION=\d+x(\d+)/.exec(lines[i]);
+            var next = (lines[i + 1] || '').trim();
+            if (m && next && next.charAt(0) !== '#') {
+                try {
+                    byHeight[m[1]] = new URL(next, baseUrl).href;
+                } catch (e) {}
+            }
+        }
+        var list = Object.keys(byHeight).sort(function (a, b) { return a - b; }).map(function (h) {
+            return { title: h + 'p', url: byHeight[h] };
+        });
+        done(list);
+    }
 
-            push(function () {
-                if (notify) Lampa.Noty.show(Object.keys(queue).length ? 'Не все відправлено' : 'Таймкоди синхронізовано');
+    /* ===================== ВІДТВОРЕННЯ ТА ЯКІСТЬ ===================== */
+    function timelineFor(movie, season, episode) {
+        var base = movie.original_title || movie.original_name || movie.title || movie.name || '';
+        var key = episode ? [season, season > 10 ? ':' : '', episode, base].join('') : base;
+        var hash = (Lampa.Utils && Lampa.Utils.hash) ? Lampa.Utils.hash(key) : key;
+        var link = (Lampa.Timeline && Lampa.Timeline.link) ? Lampa.Timeline.link(movie, season, episode) : '';
+        return { hash: hash, view: Lampa.Timeline.view(hash, link) };
+    }
+
+    function buildPlayerItem(title, stream, tl) {
+        var item = { title: title, url: stream.url, timeline: tl.view };
+        if (isAshdi(stream.url) && !isAndroidApp()) item.hls_type = 'native';
+        return item;
+    }
+
+    function playStream(title, stream, tl, playlist) {
+        var item = buildPlayerItem(title, stream, tl);
+        var list = playlist || [item];
+        Lampa.Player.play(item);
+        Lampa.Player.playlist(list);
+    }
+
+    function openQualityAndPlay(title, stream, tl, back, playlist) {
+        var url = stream.url;
+
+        function showMenu(variants) {
+            var items = [{ title: 'Авто', url: url }];
+            if (variants.length) items.push({ title: 'Найкраща (' + variants[variants.length - 1].title + ')', url: variants[variants.length - 1].url });
+            items = items.concat(variants);
+
+            Lampa.Select.show({
+                title: 'Якість — ' + title,
+                items: items,
+                onSelect: function (q) {
+                    Lampa.Controller.toggle(back);
+                    markViewed(tl.hash);
+                    var chosenStream = { url: q.url, isAshdi: stream.isAshdi };
+                    var list = playlist ? playlist.map(function (p, idx) {
+                        if (idx !== 0) return p;
+                        var nextItem = { title: p.title, url: q.url, timeline: p.timeline };
+                        if (isAshdi(q.url) && !isAndroidApp()) nextItem.hls_type = 'native';
+                        return nextItem;
+                    }) : [buildPlayerItem(title, chosenStream, tl)];
+                    playStream(title, chosenStream, tl, list);
+                },
+                onBack: function () { Lampa.Controller.toggle(back); }
             });
-        }, function (code) {
-            if (notify) Lampa.Noty.show('Помилка синхронізації: ' + code);
+        }
+
+        if (!/\.m3u8(\?|$)/i.test(url)) return showMenu([]);
+        fetchText(url, { referer: isAshdi(url) ? 'https://ashdi.vip/' : '' }, function (text) {
+            parseHlsVariants(text, url, showMenu);
+        }, function () {
+            showMenu([]);
         });
     }
 
-    function settings() {
+    /* ===================== КОМПОНЕНТ ПОШУКУ ===================== */
+    function MyParserComponent(object) {
+        var scroll = new Lampa.Scroll({ mask: true, over: true, step: 250 });
+        var html = $('<div class="my-parser"></div>');
+        var movie = object.movie || {};
+        var back = 'content';
+
+        this.create = function () {
+            var self = this;
+            scroll.minus();
+            html.append(scroll.render());
+            self.activity.loader(true);
+
+            var query = movie.title || movie.name || movie.original_title || movie.original_name || '';
+            var activeSources = SOURCES.filter(function (s) {
+                var v = Lampa.Storage.get('my_src_' + s.id, s.enabled);
+                return v !== false && v !== 'false';
+            });
+
+            var results = [];
+            var left = activeSources.length;
+            if (!left) {
+                self.activity.loader(false);
+                scroll.append($('<div style="padding:2em">Усі джерела вимкнено в налаштуваннях</div>'));
+                return html;
+            }
+
+            activeSources.forEach(function (src) {
+                searchSource(src, query, function (items) {
+                    items.forEach(function (it) { it.sourceName = src.name; results.push(it); });
+                    if (--left === 0) renderResults(results);
+                });
+            });
+
+            function renderResults(list) {
+                scroll.clear();
+                var body = $('<div style="padding:1.5em"></div>');
+                body.append($('<div style="font-size:1.4em;margin-bottom:1em">CUB: ' + getCubProfileKey() + ' · Знайдено: ' + list.length + '</div>'));
+
+                if (!list.length) {
+                    body.append($('<div>Нічого не знайдено</div>'));
+                }
+
+                list.forEach(function (item) {
+                    var row = $('<div class="selector" style="padding:.9em 1.2em;margin-bottom:.6em;border-radius:.6em;background:rgba(255,255,255,.08)"></div>');
+                    row.append($('<div style="font-weight:700"></div>').text(item.title));
+                    row.append($('<div style="opacity:.7;font-size:.9em"></div>').text(item.sourceName + ' · ' + item.url));
+                    row.on('hover:enter', function () {
+                        Lampa.Loading.start(function () { Lampa.Loading.stop(); });
+                        fetchText(item.url, {}, function (pageHtml) {
+                            Lampa.Loading.stop();
+                            var streams = extractStreamsFromPage(pageHtml, item.url);
+                            if (!streams.length) return Lampa.Noty.show('Потоків не знайдено');
+
+                            var tl = timelineFor(movie);
+
+                            Lampa.Select.show({
+                                title: item.title,
+                                items: streams.map(function (st, i) {
+                                    return { title: st.title, subtitle: isViewed(tl.hash) ? 'Переглянуто' : '', idx: i };
+                                }),
+                                onSelect: function (sel) {
+                                    var chosen = streams[sel.idx];
+                                    var proceed = function (resolvedStream) {
+                                        var orderedStreams = [resolvedStream].concat(
+                                            streams.filter(function (_, idx) { return idx !== sel.idx; })
+                                        );
+                                        var orderedPlaylist = orderedStreams.map(function (st) {
+                                            return buildPlayerItem(item.title + ' · ' + st.title, st, tl);
+                                        });
+                                        openQualityAndPlay(item.title, resolvedStream, tl, back, orderedPlaylist);
+                                    };
+
+                                    if (chosen.isAshdi && !/\.m3u8(\?|$)/i.test(chosen.url)) {
+                                        Lampa.Loading.start(function () { Lampa.Loading.stop(); });
+                                        resolveAshdi(chosen.url, item.url, function (resolved) {
+                                            Lampa.Loading.stop();
+                                            proceed(resolved);
+                                        });
+                                    } else {
+                                        proceed(chosen);
+                                    }
+                                },
+                                onBack: function () { Lampa.Controller.toggle(back); }
+                            });
+                        }, function () {
+                            Lampa.Loading.stop();
+                            Lampa.Noty.show('Не вдалося відкрити сторінку джерела');
+                        });
+                    });
+                    body.append(row);
+                });
+
+                scroll.append(body);
+                self.activity.loader(false);
+                self.activity.toggle();
+            }
+
+            return html;
+        };
+
+        this.start = function () {
+            Lampa.Controller.add(back, {
+                toggle: function () {
+                    Lampa.Controller.collectionSet(scroll.render());
+                    Lampa.Controller.collectionFocus(false, scroll.render());
+                },
+                back: function () { Lampa.Activity.backward(); }
+            });
+            Lampa.Controller.toggle(back);
+        };
+        this.render = function () { return html; };
+        this.pause = function () {};
+        this.stop = function () {};
+        this.destroy = function () { scroll.destroy(); html.remove(); };
+    }
+
+    /* ===================== НАЛАШТУВАННЯ ТА КНОПКА ===================== */
+    function addSettings() {
+        if (!Lampa.SettingsApi) return;
+
         Lampa.SettingsApi.addComponent({
-            component: 'my_sync',
-            name: 'Моя синхронізація',
-            icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 9a8 8 0 0114-3l2 2M20 15a8 8 0 01-14 3l-2-2M20 3v5h-5M4 21v-5h5"/></svg>'
+            component: PLUGIN_ID,
+            name: 'Мій парсер (UA)',
+            icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M8 12h8M12 8v8"/></svg>'
         });
 
-        [['my_sync_url', 'Адреса сервера'], ['my_sync_key', 'Секретний ключ']].forEach(function (p) {
+        Lampa.SettingsApi.addParam({
+            component: PLUGIN_ID,
+            param: { name: 'my_cub_fallback_key', type: 'input', values: '', default: 'default' },
+            field: { name: 'Резервний ключ профілю (якщо CUB не визначився)', description: 'Наприклад: me, wife, mom' }
+        });
+
+        Lampa.SettingsApi.addParam({
+            component: PLUGIN_ID,
+            param: { name: 'my_ashdi_direct', type: 'trigger', default: true },
+            field: { name: 'Ashdi напряму', description: 'Пробувати без проксі; при блокуванні підключиться проксі' }
+        });
+
+        SOURCES.forEach(function (src) {
             Lampa.SettingsApi.addParam({
-                component: 'my_sync',
-                param: { name: p[0], type: 'input', values: '', default: '' },
-                field: { name: p[1] },
-                onChange: function () { sync(false); }
+                component: PLUGIN_ID,
+                param: { name: 'my_src_' + src.id, type: 'trigger', default: src.enabled },
+                field: { name: src.name, description: src.host }
             });
         });
 
         Lampa.SettingsApi.addParam({
-            component: 'my_sync',
+            component: PLUGIN_ID,
+            param: { name: 'my_sync_url', type: 'input', values: '', default: '' },
+            field: { name: 'Сервер синхронізації (опціонально)' }
+        });
+        Lampa.SettingsApi.addParam({
+            component: PLUGIN_ID,
+            param: { name: 'my_sync_key', type: 'input', values: '', default: '' },
+            field: { name: 'Ключ синхронізації' }
+        });
+        Lampa.SettingsApi.addParam({
+            component: PLUGIN_ID,
             param: { name: 'my_sync_now', type: 'button' },
             field: { name: 'Синхронізувати зараз' },
-            onChange: function () { sync(true); }
+            onChange: function () { syncPull(true); }
+        });
+        Lampa.SettingsApi.addParam({
+            component: PLUGIN_ID,
+            param: { name: 'my_proxy_url', type: 'input', values: '', default: '' },
+            field: { name: 'Свій проксі-сервер (опціонально)', description: 'Наприклад, твій Cloudflare Worker' }
         });
     }
 
     function start() {
-        settings();
+        Lampa.Component.add('my_family_parser', MyParserComponent);
+        addSettings();
 
-        Lampa.Timeline.listener.follow('update', function (e) {
-            remember(e.data.hash, e.data.road);
-            schedule();
+        if (Lampa.Timeline && Lampa.Timeline.listener) {
+            Lampa.Timeline.listener.follow('update', function (e) {
+                if (!e || !e.data || !e.data.road) return;
+                syncQueue[e.data.hash] = {
+                    hash: String(e.data.hash),
+                    percent: e.data.road.percent,
+                    time: e.data.road.time,
+                    duration: e.data.road.duration,
+                    updated: e.data.road.updated
+                };
+                if (!syncTimer) syncTimer = setTimeout(syncPush, 60000);
+            });
+        }
+
+        if (Lampa.Player && Lampa.Player.listener) {
+            Lampa.Player.listener.follow('destroy', function () {
+                setTimeout(syncPush, 1000);
+            });
+        }
+
+        Lampa.Listener.follow('full', function (e) {
+            if (e.type !== 'complite') return;
+            var box = e.object.activity.render().find('.full-start-new__buttons, .full-start__buttons').first();
+            if (!box.length || box.find('.my-family-btn').length) return;
+
+            var btn = $('<div class="full-start__button selector my-family-btn"><span>Мій UA</span></div>');
+            btn.on('hover:enter', function () {
+                Lampa.Activity.push({
+                    url: '',
+                    title: 'Мій UA (' + getCubProfileKey() + ')',
+                    component: 'my_family_parser',
+                    movie: e.data.movie,
+                    page: 1
+                });
+            });
+            box.append(btn);
         });
-
-        // після закриття плеєра відправляємо одразу
-        Lampa.Player.listener.follow('destroy', function () {
-            setTimeout(function () { push(); }, 1000);
-        });
-
-        // повернулись у додаток: підтягуємо зміни з інших пристроїв
-        document.addEventListener('visibilitychange', function () {
-            if (document.hidden) push();
-            else sync(false);
-        });
-        setInterval(function () { sync(false); }, 5 * 60000);
-
-        sync(false);
     }
 
     if (window.appready) start();
     else Lampa.Listener.follow('app', function (e) {
         if (e.type === 'ready') start();
-    });
-})();
-
-/* ===================== 2. МОЇ ВІДЕО ===================== */
-(function () {
-    'use strict';
-
-    if (window.my_videos_started) return;
-    window.my_videos_started = true;
-
-    // films.json лежить поруч із цим файлом
-    var SCRIPT = document.currentScript ? document.currentScript.src : '';
-    var LIST_URL = SCRIPT.replace(/[^\/]*(\?.*)?$/, '') + 'films.json';
-
-    // GET-запит, повертає текст відповіді
-    function load(url, done, fail) {
-        var xhr = new XMLHttpRequest();
-        xhr.open('GET', url, true);
-        xhr.timeout = 15000;
-        xhr.onload = function () {
-            if (xhr.status === 200) done(xhr.responseText);
-            else fail();
-        };
-        xhr.onerror = xhr.ontimeout = fail;
-        xhr.send();
-    }
-
-    // щоб "Big Buck Bunny" і "big  buck-bunny!" вважались однаковими
-    function normalize(text) {
-        return String(text || '').toLowerCase().replace(/[’'ʼ`]/g, '').replace(/[\s.,:;!?()\[\]"«»_-]+/g, ' ').trim();
-    }
-
-    // шукаємо картку у списку: спочатку за номером TMDB, потім за будь-якою з назв
-    function find(list, card) {
-        var type = card.original_name ? 'tv' : 'movie';
-        var names = [card.title, card.original_title, card.name, card.original_name].map(normalize).filter(Boolean);
-
-        return list.filter(function (entry) {
-            if ((entry.type || 'movie') !== type) return false;
-            if (entry.tmdb) return entry.tmdb === card.id;
-
-            return [entry.title].concat(entry.titles || []).some(function (t) {
-                return names.indexOf(normalize(t)) >= 0;
-            });
-        })[0];
-    }
-
-    // таймкод у тому ж форматі, що й у самій Lampa, тому позначки перегляду видно в картці
-    function timeline(card, season, episode) {
-        var key = episode
-            ? [season, season > 10 ? ':' : '', episode, card.original_name].join('')
-            : card.original_title || card.original_name;
-
-        return Lampa.Timeline.view(Lampa.Utils.hash(key), Lampa.Timeline.link(card, season, episode));
-    }
-
-    // варіанти якості з головного HLS-плейлиста, від найменшої до найбільшої
-    function variants(text, base) {
-        // звук окремою доріжкою: пряме посилання на якість було б німим
-        if (/#EXT-X-MEDIA:.*TYPE=AUDIO.*URI=/.test(text)) return [];
-
-        var lines = text.split(/\r?\n/), found = {};
-
-        for (var i = 0; i < lines.length; i++) {
-            var m = /^#EXT-X-STREAM-INF:.*RESOLUTION=\d+x(\d+)/.exec(lines[i]);
-            var next = (lines[i + 1] || '').trim();
-            if (m && next && next.charAt(0) !== '#') found[m[1]] = new URL(next, base).href;
-        }
-
-        return Object.keys(found).sort(function (a, b) { return a - b; }).map(function (h) {
-            return { title: h + 'p', url: found[h] };
-        });
-    }
-
-    // вікно зі списком; back = куди повернути керування після закриття
-    function select(title, items, back, onSelect) {
-        Lampa.Select.show({
-            title: title,
-            items: items,
-            onSelect: function (item) {
-                Lampa.Controller.toggle(back);
-                onSelect(item);
-            },
-            onBack: function () {
-                Lampa.Controller.toggle(back);
-            }
-        });
-    }
-
-    function play(title, url, time) {
-        var item = { title: title, url: url, timeline: time };
-
-        Lampa.Player.play(item);
-        Lampa.Player.playlist([item]);
-    }
-
-    function chooseQuality(title, url, time, back) {
-        function show(list) {
-            var items = [{ title: 'Авто', url: url }];
-            if (list.length) items.push({ title: 'Найкраща', url: list[list.length - 1].url });
-            select('Якість', items.concat(list), back, function (q) { play(title, q.url, time); });
-        }
-
-        // для звичайного mp4 вибирати нічого
-        if (!/\.m3u8(\?|$)/.test(url)) return play(title, url, time);
-
-        load(url, function (text) { show(variants(text, url)); }, function () { show([]); });
-    }
-
-    function open(card) {
-        var back = Lampa.Controller.enabled().name;
-        var name = card.title || card.name;
-
-        // ?t=... щоб зміни у films.json підхоплювались одразу
-        load(LIST_URL + '?t=' + Date.now(), function (text) {
-            var list, entry;
-
-            try { list = JSON.parse(text); }
-            catch (e) { return Lampa.Noty.show('Помилка у films.json: перевірте коми та лапки'); }
-
-            entry = find(list, card);
-            if (!entry) return Lampa.Noty.show('Цього тайтлу немає у films.json');
-
-            if (!entry.episodes) return chooseQuality(name, entry.url, timeline(card), back);
-
-            var items = entry.episodes.map(function (ep) {
-                var time = timeline(card, ep.season, ep.episode);
-
-                return {
-                    title: 'Сезон ' + ep.season + ', серія ' + ep.episode,
-                    subtitle: time.percent ? 'Переглянуто ' + time.percent + '%' : '',
-                    url: ep.url,
-                    time: time
-                };
-            });
-
-            select(name, items, back, function (item) {
-                chooseQuality(name + ' · ' + item.title, item.url, item.time, back);
-            });
-        }, function () {
-            Lampa.Noty.show('Не вдалося завантажити films.json');
-        });
-    }
-
-    // Lampa повідомляє, що картка відкрилась: додаємо свою кнопку
-    Lampa.Listener.follow('full', function (e) {
-        if (e.type !== 'complite') return;
-
-        var box = e.object.activity.render().find('.full-start-new__buttons');
-        if (box.find('.my-videos').length) return;
-
-        var button = $('<div class="full-start__button selector my-videos"><span>Мої відео</span></div>');
-
-        button.on('hover:enter', function () { open(e.data.movie); });
-        box.append(button);
     });
 })();
