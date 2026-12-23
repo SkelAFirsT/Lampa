@@ -1,5 +1,5 @@
 /*
- * Моя база для Lampa. Версія 0.4
+ * Моя база для Lampa. Версія 0.5
  *
  * Файл складається з двох незалежних частин:
  *   1. СИНХРОНІЗАЦІЯ таймкодів між пристроями (потрібен свій сервер, див. README.md)
@@ -220,9 +220,9 @@
     }
 
     // шукаємо картку у списку: спочатку за номером TMDB, потім за будь-якою з назв
-    function find(list, card) {
+    function find(list, card, known) {
         var type = card.original_name ? 'tv' : 'movie';
-        var names = [card.title, card.original_title, card.name, card.original_name].map(normalize).filter(Boolean);
+        var names = [card.title, card.original_title, card.name, card.original_name].concat(known || []).map(normalize).filter(Boolean);
 
         return list.filter(function (entry) {
             if ((entry.type || 'movie') !== type) return false;
@@ -296,6 +296,89 @@
         load(url, function (text) { show(variants(text, url)); }, function () { show([]); });
     }
 
+    /* ---------- інформація про тайтл: TMDB та AniList ---------- */
+
+    function isAnime(card) {
+        var genres = (card.genre_ids || []).concat((card.genres || []).map(function (g) { return g.id; }));
+        return card.original_language === 'ja' && genres.indexOf(16) >= 0;
+    }
+
+    // інші назви з TMDB
+    function tmdbNames(card, done) {
+        var type = card.original_name ? 'tv' : 'movie';
+
+        if (!card.id || (card.source && card.source !== 'tmdb' && card.source !== 'cub')) return done([]);
+
+        load(Lampa.TMDB.api(type + '/' + card.id + '/alternative_titles?api_key=' + Lampa.TMDB.key()), function (text) {
+            var data;
+            try { data = JSON.parse(text); } catch (e) { return done([]); }
+            done((data.results || data.titles || []).map(function (t) { return t.title; }));
+        }, function () { done([]); });
+    }
+
+    // назви, оцінка та наступна серія з AniList (лише для аніме)
+    function anilist(card, done) {
+        if (!isAnime(card)) return done(null);
+
+        var year = parseInt(card.first_air_date || card.release_date, 10);
+        var query = 'query ($search: String) { Page(perPage: 5) { media(search: $search, type: ANIME, sort: SEARCH_MATCH) {' +
+            ' title { romaji english native } synonyms averageScore startDate { year } nextAiringEpisode { episode airingAt } } } }';
+        var xhr = new XMLHttpRequest();
+
+        xhr.open('POST', 'https://graphql.anilist.co', true);
+        xhr.timeout = 15000;
+        xhr.setRequestHeader('Content-Type', 'application/json');
+        xhr.onload = function () {
+            var found;
+            try {
+                // щоб не сплутати з іншим аніме, рік початку має збігатися (плюс-мінус один)
+                found = JSON.parse(xhr.responseText).data.Page.media.filter(function (m) {
+                    return !year || Math.abs((m.startDate.year || 0) - year) <= 1;
+                })[0];
+            } catch (e) {}
+            done(found || null);
+        };
+        xhr.onerror = xhr.ontimeout = function () { done(null); };
+        xhr.send(JSON.stringify({ query: query, variables: { search: card.original_name || card.original_title } }));
+    }
+
+    // чекаємо на обидва сервіси і збираємо все разом
+    function details(card, done) {
+        var names = null, anime, waiting = 2;
+
+        function finish() {
+            if (--waiting) return;
+
+            var all = [card.title, card.name, card.original_title, card.original_name].concat(names);
+            if (anime) all = all.concat([anime.title.romaji, anime.title.english, anime.title.native], anime.synonyms);
+
+            var seen = {};
+            done(all.filter(function (n) {
+                var key = normalize(n);
+                if (!key || seen[key]) return false;
+                return (seen[key] = true);
+            }), anime);
+        }
+
+        tmdbNames(card, function (list) { names = list; finish(); });
+        anilist(card, function (found) { anime = found; finish(); });
+    }
+
+    /* ---------- варіанти відтворення ---------- */
+
+    // запис із одним url і запис зі списком variants зводимо до одного вигляду
+    function variantsOf(item) {
+        var list = item.variants || [{ source: item.source, voice: item.voice, url: item.url }];
+
+        return list.filter(function (v) { return v.url; }).map(function (v) {
+            return { source: v.source || 'Основне', voice: v.voice || 'Без назви', url: v.url };
+        });
+    }
+
+    function unique(list) {
+        return list.filter(function (value, i) { return list.indexOf(value) === i; });
+    }
+
     var STYLE = '<style id="my-videos-style">' +
         '.mv{padding:1.5em}' +
         '.mv__head{display:flex;gap:1.2em;align-items:flex-end;margin-bottom:1.4em}' +
@@ -313,6 +396,8 @@
         '.mv__tab.focus,.mv__row.focus{background:#fff;color:#000}' +
         '.mv__row.focus .mv__num{background:rgba(0,0,0,.1)}' +
         '.mv__empty{opacity:.7}' +
+        '.mv__about{margin-bottom:1.2em;line-height:1.5;opacity:.8}' +
+        '.mv__label{opacity:.6;margin-right:.3em;align-self:center}' +
         '</style>';
 
     // наш власний екран зі списком відео
@@ -322,7 +407,6 @@
         var scroll = new Lampa.Scroll({ mask: true, over: true, step: 250 });
         var html = $('<div></div>');
         var body = $('<div class="mv"></div>');
-        var tabs = $('<div class="mv__tabs"></div>');
         var rows = $('<div></div>');
         var last = null;
         var alive = true;
@@ -352,52 +436,110 @@
             body.append(head);
         }
 
-        function row(number, title, url, time, playTitle) {
+        var about = $('<div class="mv__about"></div>');
+        var seasons = $('<div></div>');
+        var sources = $('<div></div>');
+        var voices = $('<div></div>');
+        var store = 'my_videos_choice_' + (card.original_name ? 'tv_' : 'movie_') + card.id;
+        var chosen = {};        // вибрані сезон, джерело та озвучка
+        var items = [];         // усі серії (або один фільм)
+
+        // ряд вкладок; показуємо лише коли є з чого вибирати
+        function bar(holder, label, key, values, text) {
+            holder.empty();
+            if (values.indexOf(chosen[key]) < 0) chosen[key] = values[0];
+            if (values.length < 2) return;
+
+            var line = $('<div class="mv__tabs"></div>').append($('<div class="mv__label"></div>').text(label));
+
+            values.forEach(function (value) {
+                var tab = $('<div class="mv__tab selector"></div>').text(text ? text(value) : value);
+
+                if (value === chosen[key]) {
+                    tab.addClass('active');
+                    if (last && last.getAttribute && last.getAttribute('data-tab') === key) last = tab[0];
+                }
+                tab.attr('data-tab', key);
+
+                line.append(selectable(tab, function () {
+                    chosen[key] = value;
+                    Lampa.Storage.set(store, chosen);   // пам'ятаємо вибір для цього тайтлу
+                    last = tab[0];
+                    draw();
+                    self.start();
+                }));
+            });
+            holder.append(line);
+        }
+
+        function row(item, variant) {
+            var time = timeline(card, item.season, item.episode);
             var element = $('<div class="mv__row selector"><div class="mv__num"></div><div class="mv__body"><div class="mv__name"></div></div></div>');
 
-            element.find('.mv__num').text(number);
-            element.find('.mv__name').text(title);
-            // смужка прогресу від самої Lampa: оновлюється після перегляду
+            element.find('.mv__num').text(item.episode || '▶');
+            element.find('.mv__name').text(item.title);
+            // смужка прогресу від самої Lampa: спільна для всіх джерел та озвучок
             element.find('.mv__body').append(Lampa.Timeline.render(time));
 
             selectable(element, function () {
-                chooseQuality(playTitle, url, Lampa.Timeline.view(time.hash, Lampa.Timeline.link(card, time.season, time.episode)), 'content');
+                var title = item.episode ? name + ' · ' + item.title : name;
+                chooseQuality(title, variant.url, timeline(card, item.season, item.episode), 'content');
             });
             rows.append(element);
         }
 
-        function season(episodes, number) {
-            rows.empty();
-            tabs.find('.mv__tab').removeClass('active').filter('[data-season="' + number + '"]').addClass('active');
+        function draw() {
+            var numbers = unique(items.map(function (i) { return i.season || 0; }));
+            bar(seasons, 'Сезон', 'season', numbers, String);
 
-            episodes.filter(function (ep) { return ep.season === number; }).forEach(function (ep) {
-                var title = ep.title || 'Серія ' + ep.episode;
-                row(ep.episode, title, ep.url, timeline(card, ep.season, ep.episode), name + ' · ' + title);
+            var current = items.filter(function (i) { return (i.season || 0) === chosen.season; });
+            var all = [].concat.apply([], current.map(function (i) { return i.variants; }));
+
+            bar(sources, 'Джерело', 'source', unique(all.map(function (v) { return v.source; })));
+            bar(voices, 'Озвучка', 'voice', unique(all.filter(function (v) {
+                return v.source === chosen.source;
+            }).map(function (v) { return v.voice; })));
+
+            rows.empty();
+            current.forEach(function (item) {
+                var variant = item.variants.filter(function (v) {
+                    return v.source === chosen.source && v.voice === chosen.voice;
+                })[0];
+                if (variant) row(item, variant);
             });
         }
 
         function fill(entry) {
-            if (!entry.episodes) return row('▶', 'Дивитись', entry.url, timeline(card), name);
+            var list = entry.episodes || [entry];
 
-            var episodes = entry.episodes.slice().sort(function (a, b) {
+            items = list.map(function (ep) {
+                return {
+                    season: entry.episodes ? ep.season : 0,
+                    episode: entry.episodes ? ep.episode : 0,
+                    title: entry.episodes ? ep.title || 'Серія ' + ep.episode : 'Дивитись',
+                    variants: variantsOf(ep)
+                };
+            }).filter(function (i) { return i.variants.length; }).sort(function (a, b) {
                 return a.season - b.season || a.episode - b.episode;
             });
-            var seasons = [];
 
-            episodes.forEach(function (ep) {
-                if (seasons.indexOf(ep.season) < 0) seasons.push(ep.season);
-            });
+            var saved = Lampa.Storage.get(store, {});
+            chosen = { season: saved.season, source: saved.source, voice: saved.voice };
+            draw();
+        }
 
-            seasons.forEach(function (number) {
-                var tab = $('<div class="mv__tab selector"></div>').text('Сезон ' + number).attr('data-season', number);
+        function showAbout(names, anime) {
+            var lines = [];
 
-                tabs.append(selectable(tab, function () {
-                    season(episodes, number);
-                    self.start();
-                }));
-            });
+            if (anime && anime.averageScore) lines.push('Оцінка AniList: ' + anime.averageScore + ' зі 100');
+            if (anime && anime.nextAiringEpisode) {
+                lines.push('Серія ' + anime.nextAiringEpisode.episode + ' виходить ' +
+                    new Date(anime.nextAiringEpisode.airingAt * 1000).toLocaleDateString('uk-UA'));
+            }
+            if (names.length > 1) lines.push('Інші назви: ' + names.slice(1, 9).join(' / '));
+            if (card.overview) lines.push(card.overview);
 
-            season(episodes, seasons[0]);
+            lines.forEach(function (line) { about.append($('<div></div>').text(line)); });
         }
 
         function ready(message) {
@@ -411,27 +553,32 @@
             if (!$('#my-videos-style').length) $('head').append(STYLE);
 
             header();
-            body.append(tabs).append(rows);
+            body.append(about).append(seasons).append(sources).append(voices).append(rows);
             scroll.minus();
             scroll.append(body);
             html.append(scroll.render());
             this.activity.loader(true);
 
-            // ?t=... щоб зміни у films.json підхоплювались одразу
-            load(LIST_URL + '?t=' + Date.now(), function (text) {
-                var list, entry;
-
+            details(card, function (names, anime) {
                 if (!alive) return;
-                try { list = JSON.parse(text); }
-                catch (e) { return ready('Помилка у films.json: перевірте коми та лапки'); }
+                showAbout(names, anime);
 
-                entry = find(list, card);
-                if (!entry) return ready('Цього тайтлу поки немає у films.json');
+                // ?t=... щоб зміни у films.json підхоплювались одразу
+                load(LIST_URL + '?t=' + Date.now(), function (text) {
+                    var list, entry;
 
-                fill(entry);
-                ready();
-            }, function () {
-                ready('Не вдалося завантажити films.json');
+                    if (!alive) return;
+                    try {
+                        list = JSON.parse(text);
+                        entry = find(list, card, names);
+                        if (entry) fill(entry);
+                    }
+                    catch (e) { return ready('Помилка у films.json: перевірте коми та лапки'); }
+
+                    ready(entry ? '' : 'Цього тайтлу поки немає у films.json');
+                }, function () {
+                    ready('Не вдалося завантажити films.json');
+                });
             });
         };
 
