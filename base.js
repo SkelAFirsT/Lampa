@@ -1,5 +1,5 @@
 /*
- * Моя база для Lampa. Версія 0.6
+ * Моя база для Lampa. Версія 0.7
  *
  * Файл складається з двох незалежних частин:
  *   1. СИНХРОНІЗАЦІЯ таймкодів між пристроями (потрібен свій сервер, див. README.md)
@@ -440,7 +440,7 @@
         var seasons = $('<div></div>');
         var sources = $('<div></div>');
         var voices = $('<div></div>');
-        var store = 'my_videos_choice_' + (card.original_name ? 'tv_' : 'movie_') + card.id;
+        var store = 'my_videos_choice_' + (card.original_name ? 'tv_' : 'movie_') + (card.id || normalize(card.title || card.name));
         var chosen = {};        // вибрані сезон, джерело та озвучка
         var items = [];         // усі серії (або один фільм)
 
@@ -637,8 +637,8 @@
                 var card = { id: entry.tmdb || 0, title: entry.title };
 
                 // Lampa відрізняє серіал від фільму за полем original_name
-                if (entry.type === 'tv') card.name = card.original_name = entry.title;
-                else card.original_title = entry.title;
+                if (entry.type === 'tv') card.name = card.original_name = entry.original || entry.title;
+                else card.original_title = entry.original || entry.title;
 
                 open(card);
             });
@@ -652,11 +652,59 @@
 
         Lampa.Component.add('my_videos', Screen);
         Lampa.Menu.addButton(icon, 'Мої відео', openList);
-        Lampa.Noty.show('Моя база 0.6 завантажена');
+        Lampa.Noty.show('Моя база 0.7 завантажена');
     }
 
     if (window.appready) register();
     else Lampa.Listener.follow('app', function (e) { if (e.type === 'ready') register(); });
+
+    /* ---------- трейлери: офіційний список відео з TMDB, відтворення з YouTube ---------- */
+
+    var LANGS = { uk: 'Українською', en: 'Англійською', ja: 'Японською', ko: 'Корейською' };
+    var KINDS = { Trailer: 'Трейлер', Teaser: 'Тизер' };
+
+    function openTrailers(card) {
+        var back = Lampa.Controller.enabled().name;
+        var type = card.original_name ? 'tv' : 'movie';
+        var languages = ['uk', 'en', card.original_language].filter(Boolean).join(',');
+        var url = Lampa.TMDB.api(type + '/' + card.id + '/videos?api_key=' + Lampa.TMDB.key() +
+            '&language=uk&include_video_language=' + languages);
+
+        load(url, function (text) {
+            var list;
+
+            try { list = JSON.parse(text).results || []; }
+            catch (e) { return Lampa.Noty.show('Не вдалося прочитати список трейлерів'); }
+
+            // спочатку українські, далі трейлери перед тизерами, новіші вище
+            function rank(v) {
+                return (v.iso_639_1 === 'uk' ? 0 : 2) + (v.type === 'Trailer' ? 0 : 1);
+            }
+
+            var items = list.filter(function (v) {
+                return v.site === 'YouTube' && KINDS[v.type] && v.key;
+            }).sort(function (a, b) {
+                return rank(a) - rank(b) || String(b.published_at || '').localeCompare(String(a.published_at || ''));
+            }).map(function (v) {
+                return {
+                    title: v.name || KINDS[v.type],
+                    subtitle: KINDS[v.type] + ' · ' + (LANGS[v.iso_639_1] || v.iso_639_1),
+                    url: 'https://www.youtube.com/watch?v=' + v.key
+                };
+            });
+
+            if (!items.length) return Lampa.Noty.show('Для цього тайтлу трейлерів у TMDB немає');
+
+            select('Трейлери', items, back, function (item) {
+                var video = { title: item.title, url: item.url };
+
+                Lampa.Player.play(video);
+                Lampa.Player.playlist([video]);
+            });
+        }, function () {
+            Lampa.Noty.show('Не вдалося отримати трейлери, перевірте інтернет');
+        });
+    }
 
     // Lampa повідомляє, що картка відкрилась: додаємо свою кнопку
     Lampa.Listener.follow('full', function (e) {
@@ -669,5 +717,10 @@
 
         button.on('hover:enter', function () { open(e.data.movie); });
         box.append(button);
+
+        var trailers = $('<div class="full-start__button selector my-trailers"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M10 9l5 3-5 3z" fill="currentColor"/></svg><span>Трейлери</span></div>');
+
+        trailers.on('hover:enter', function () { openTrailers(e.data.movie); });
+        box.append(trailers);
     });
 })();

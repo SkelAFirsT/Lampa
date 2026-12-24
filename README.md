@@ -1,4 +1,4 @@
-# Моя база для Lampa (версія 0.6)
+# Моя база для Lampa (версія 0.7)
 
 Основний плагін: `base.js`. Адреса для Lampa: `https://skelafirst.github.io/Lampa/base.js`.
 
