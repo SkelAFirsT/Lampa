@@ -1,5 +1,5 @@
 /*
- * Моя база для Lampa. Версія 0.5
+ * Моя база для Lampa. Версія 0.6
  *
  * Файл складається з двох незалежних частин:
  *   1. СИНХРОНІЗАЦІЯ таймкодів між пристроями (потрібен свій сервер, див. README.md)
@@ -618,7 +618,42 @@
         Lampa.Activity.push({ url: '', title: 'Мої відео', component: 'my_videos', movie: card, page: 1 });
     }
 
-    function register() { Lampa.Component.add('my_videos', Screen); }
+    // увесь список films.json: відкривається з бокового меню
+    function openList() {
+        var back = Lampa.Controller.enabled().name;
+
+        load(LIST_URL + '?t=' + Date.now(), function (text) {
+            var list;
+
+            try { list = JSON.parse(text); }
+            catch (e) { return Lampa.Noty.show('Помилка у films.json: перевірте коми та лапки'); }
+
+            var items = list.map(function (entry) {
+                return { title: entry.title || 'Без назви', subtitle: entry.type === 'tv' ? 'Серіал' : 'Фільм', entry: entry };
+            });
+
+            select('Мої відео', items, back, function (item) {
+                var entry = item.entry;
+                var card = { id: entry.tmdb || 0, title: entry.title };
+
+                // Lampa відрізняє серіал від фільму за полем original_name
+                if (entry.type === 'tv') card.name = card.original_name = entry.title;
+                else card.original_title = entry.title;
+
+                open(card);
+            });
+        }, function () {
+            Lampa.Noty.show('Не вдалося завантажити films.json');
+        });
+    }
+
+    function register() {
+        var icon = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 4l13 8-13 8z"/></svg>';
+
+        Lampa.Component.add('my_videos', Screen);
+        Lampa.Menu.addButton(icon, 'Мої відео', openList);
+        Lampa.Noty.show('Моя база 0.6 завантажена');
+    }
 
     if (window.appready) register();
     else Lampa.Listener.follow('app', function (e) { if (e.type === 'ready') register(); });
@@ -630,7 +665,7 @@
         var box = e.object.activity.render().find('.full-start-new__buttons');
         if (box.find('.my-videos').length) return;
 
-        var button = $('<div class="full-start__button selector my-videos"><span>Мої відео</span></div>');
+        var button = $('<div class="full-start__button selector my-videos"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 4l13 8-13 8z"/></svg><span>Мої відео</span></div>');
 
         button.on('hover:enter', function () { open(e.data.movie); });
         box.append(button);
