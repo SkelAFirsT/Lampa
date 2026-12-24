@@ -3,13 +3,12 @@
 Основний плагін: `base.js`. Адреса для Lampa: `https://skelafirst.github.io/Lampa/base.js`.
 
 ## 1. Сервер (Cloudflare, безкоштовний план)
-1. dash.cloudflare.com → Storage & Databases → D1 → створіть базу `lampa-sync`.
-2. Workers & Pages → створіть Worker `lampa-sync`, замініть його код на `worker/worker.js`, натисніть Deploy.
-3. У Worker: Bindings → додайте D1 database, ім'я змінної `DB`, база `lampa-sync`.
-4. Settings → Variables and Secrets → Secret з іменем `KEY`. Значення: довгий випадковий рядок (30+ символів).
-5. Скопіюйте адресу Worker (`https://lampa-sync.....workers.dev`).
+1. dash.cloudflare.com → Workers & Pages → Create application → Import a repository → підключіть GitHub і виберіть `Lampa`.
+2. Назва проєкту: `lampa-sync`. Натисніть Deploy. Базу D1 буде створено за файлом `wrangler.jsonc`.
+3. У Worker: Settings → Variables and Secrets → Add → тип Secret, ім'я `KEY`, значення: випадковий рядок із 30+ символів.
+4. Скопіюйте адресу Worker (`https://lampa-sync.....workers.dev`).
 
-Назви пунктів у панелі Cloudflare можуть трохи відрізнятися.
+Якщо база не створилась сама: створіть D1 у Storage & Databases і додайте прив'язку з іменем `DB` у Bindings.
 
 ## 2. Плагін (GitHub Pages)
 1. Файли лежать у репозиторії `SkelAFirsT/Lampa`.
