@@ -1,5 +1,5 @@
 /*
- * Моя база для Lampa. Версія 0.7
+ * Моя база для Lampa. Версія 0.8
  *
  * Файл складається з двох незалежних частин:
  *   1. СИНХРОНІЗАЦІЯ таймкодів між пристроями (потрібен свій сервер, див. README.md)
@@ -652,7 +652,7 @@
 
         Lampa.Component.add('my_videos', Screen);
         Lampa.Menu.addButton(icon, 'Мої відео', openList);
-        Lampa.Noty.show('Моя база 0.7 завантажена');
+        Lampa.Noty.show('Моя база 0.8 завантажена');
     }
 
     if (window.appready) register();
@@ -711,14 +711,17 @@
         if (e.type !== 'complite') return;
 
         var box = e.object.activity.render().find('.full-start-new__buttons');
-        if (box.find('.my-videos').length) return;
+        if (box.find('.my-trailers').length) return;
 
-        var button = $('<div class="full-start__button selector my-videos"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 4l13 8-13 8z"/></svg><span>Мої відео</span></div>');
+        // список джерел Lampa: звідси кнопку можна закріпити довгим натисканням
+        var sources = e.object.activity.render().find('.buttons--container');
+
+        var button = $('<div class="full-start__button selector my-videos" data-subtitle="Власний список films.json"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 4l13 8-13 8z"/></svg><span>Мої відео</span></div>');
 
         button.on('hover:enter', function () { open(e.data.movie); });
-        box.append(button);
+        sources.prepend(button);
 
-        var trailers = $('<div class="full-start__button selector my-trailers"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M10 9l5 3-5 3z" fill="currentColor"/></svg><span>Трейлери</span></div>');
+        var trailers = $('<div class="full-start__button selector my-trailers"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M10 9l5 3-5 3z" fill="currentColor"/></svg><span>Мої трейлери</span></div>');
 
         trailers.on('hover:enter', function () { openTrailers(e.data.movie); });
         box.append(trailers);
