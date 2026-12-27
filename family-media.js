@@ -1,5 +1,5 @@
 /*
- * Family Media для Lampa. Версія 1.0
+ * Family Media для Lampa. Версія 1.1
  *
  * Самодостатній сімейний медіа-плагін: показує лише відео з вашого списку films.json.
  *
@@ -18,7 +18,7 @@ if (window.family_media_started) return;
 window.family_media_started = true;
 
 /* ===================== 0. СПІЛЬНІ ПОМІЧНИКИ ===================== */
-var VERSION = '1.0';
+var VERSION = '1.1';
 
 // адреса самого файлу: визначається лише під час завантаження
 var SCRIPT = document.currentScript ? document.currentScript.src : '';
@@ -32,6 +32,14 @@ function readJson(key, fallback) {
         catch (e) { return fallback; }
     }
     return value && typeof value === 'object' ? value : fallback;
+}
+
+// відписка, яка не кидає помилок на різних версіях Lampa
+function unfollow(listener, name, handler) {
+    try {
+        if (listener && typeof listener.remove === 'function') listener.remove(name, handler);
+    }
+    catch (e) {}
 }
 
 /* ===================== 1. СИНХРОНІЗАЦІЯ ===================== */
@@ -457,7 +465,7 @@ function variants(text, base) {
 }
 
 function qualities(url, done) {
-    if (!/\.m3u8(\?|$)/i.test(url)) return done([]);
+    if (!/\.m3u8(\?|#|$)/i.test(url)) return done([]);
     load(url, function (text) { done(variants(text, url)); }, function () { done([]); });
 }
 
@@ -473,35 +481,104 @@ function pickQuality(list, height, auto) {
     return url;
 }
 
-// посилання для інших серій плейлиста
-function playlistUrl(video, variant, height) {
-    var direct = '';
-    // зовнішній плеєр приймає в плейлисті лише готові посилання
-    var external = Lampa.Storage.field('player') !== 'inner';
+// посилання, яке плеєр зможе відкрити; інакше порожній рядок
+function cleanUrl(url) {
+    if (typeof url !== 'string') return '';
+    url = url.trim();
 
-    if (DataSource.instant) {
-        DataSource.resolveStream(variant, function (stream) { direct = stream ? stream.url : ''; });
-        if (!height || external) return direct;
+    var scheme = /^([a-z][a-z0-9+.-]+):/i.exec(url);
+
+    if (!scheme) return url;        // відносна адреса на своєму сервері
+    if (!/^(https?|file|content|blob|rtsp|rtmp)$/i.test(scheme[1])) return '';
+    if (/^http/i.test(url) && !/^https?:\/\/[^\/?#\s]/i.test(url)) return '';
+    return url;
+}
+
+// resolveStream можуть переписати, тому помилка чи мовчання джерела не повинні ламати плеєр
+function resolve(variant, done) {
+    var finished = false, timer = 0;
+
+    function finish(stream, error) {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+
+        var url = cleanUrl(stream && stream.url);
+        done(url, url ? '' : error || 'Посилання порожнє або зіпсоване');
     }
 
-    // Lampa викличе цю функцію, коли дійде черга до серії
-    return function (call) {
-        DataSource.resolveStream(variant, function (stream, error) {
-            if (!stream) {
-                Lampa.Noty.show(error || 'Не вдалося отримати посилання');
-                video.url = '';
-                return call();
-            }
-            if (!height) {
-                video.url = stream.url;
-                return call();
-            }
-            qualities(stream.url, function (list) {
-                video.url = pickQuality(list, height, stream.url);
+    try { DataSource.resolveStream(variant, finish); }
+    catch (e) {
+        if (finished) throw e;
+        finish(null);
+    }
+
+    if (!finished) timer = setTimeout(function () { finish(null, 'Джерело не відповідає'); }, 20000);
+}
+
+// посилання для всього списку одразу; там, де не вийшло, буде порожній рядок
+function resolveAll(list, done) {
+    var urls = [], left = list.length, next = 0, over = false, timer = 0;
+
+    function end() {
+        if (over) return;
+        over = true;
+        clearTimeout(timer);
+        done(urls);
+    }
+
+    function keep(index, url) {
+        urls[index] = url;
+        if (--left === 0) end();
+        else if (!DataSource.instant) setTimeout(step, 0);
+    }
+
+    function step() {
+        if (over || next >= list.length) return;
+
+        var index = next++;
+        resolve(list[index].variant, function (url) { keep(index, url); });
+    }
+
+    if (DataSource.instant) {
+        while (next < list.length) step();
+    }
+    else {
+        timer = setTimeout(end, 15000);         // довше зовнішній плеєр не чекає
+        for (var i = 0; i < 4; i++) step();     // не більше 4 запитів одночасно
+    }
+}
+
+// Lampa шукає поточну серію в черзі за адресою, тому однакові адреси треба розрізняти
+function distinct(url, index, taken) {
+    if (taken[url] !== undefined && taken[url] !== index) url += '#fm' + index;
+    taken[url] = index;
+    return url;
+}
+
+// серія, до якої плеєр дійде пізніше: Lampa викличе цю функцію перед перемиканням
+function lazyUrl(video, variant, height, mark, wanted) {
+    function open(call) {
+        resolve(variant, function (url, error) {
+            function go(address) {
+                if (!wanted()) return;      // плеєр тим часом закрили
+                video.url = address;
                 call();
-            });
+            }
+
+            if (!wanted()) return;
+
+            if (!url) {
+                Lampa.Noty.show(video.title + ': ' + error);
+                // порожнє відео, щоб черга лишилась цілою і можна було перемкнути далі
+                return go(mark('about:blank#broken'));
+            }
+            if (!height) return go(mark(url));
+
+            qualities(url, function (list) { go(mark(pickQuality(list, height, url))); });
         });
-    };
+    }
+    return open;
 }
 
 /* ---------- інформація про тайтл: TMDB та AniList ---------- */
@@ -677,6 +754,11 @@ function Screen(object) {
     var asked = {};
     var last = null;        // останній активний елемент
     var playing = '';       // остання серія, яку показував плеєр
+    var queued = {};        // хеш таймкоду -> серія з черги плеєра
+    var outside = false;    // чергу віддано зовнішньому плеєру
+    var focusTimer = 0;
+    var request = 0;        // номер останньої дії користувача
+    var launches = 0;
     var alive = true;
 
     function withStills() {
@@ -839,6 +921,7 @@ function Screen(object) {
             }
 
             line.append(selectable(tab, function () {
+                request++;
                 chosen[field] = value;
                 if (field !== 'range') chosen.range = 0;
                 Lampa.Storage.set(store, chosen);       // пам'ятаємо вибір для цього тайтлу
@@ -914,6 +997,7 @@ function Screen(object) {
     }
 
     function askNumber() {
+        request++;
         Lampa.Input.edit({ title: 'Номер серії', value: '', free: true, nosave: true, nomic: true, layout: 'nums', confirmOnly: true }, function (value) {
             var number = parseInt(value, 10);
 
@@ -958,49 +1042,106 @@ function Screen(object) {
 
     /* ----- відтворення ----- */
 
+    // повертає перевірку: чи відповідь мережі ще потрібна користувачеві
+    function ticket() {
+        var number = ++request;
+        var from = Lampa.Controller.enabled().name;
+
+        return function () {
+            return !alive || number !== request || Lampa.Player.opened() ||
+                Lampa.Controller.enabled().name !== from ||
+                Lampa.Activity.active().activity !== self.activity;
+        };
+    }
+
     function watch(item) {
         var index = indexOfKey(key(item));
         if (index < 0) return;
 
-        var season = visible.slice();       // весь сезон, а не лише діапазон на екрані
+        var queue = visible.slice();        // весь сезон, а не лише діапазон на екрані
+        var current = queue[index];
+        var stale = ticket();
 
-        DataSource.resolveStream(season[index].variant, function (stream, error) {
-            if (!alive) return;
-            if (!stream) return Lampa.Noty.show(error || 'Не вдалося отримати посилання');
+        resolve(current.variant, function (url, error) {
+            if (stale()) return;
+            if (!url) return Lampa.Noty.show(playTitle(current.item) + ': ' + error);
 
-            qualities(stream.url, function (list) {
-                if (!alive) return;
-                if (!list.length) return launch(season, index, stream.url, 0);
+            qualities(url, function (list) {
+                if (stale()) return;
+                if (!list.length) return enqueue(queue, current, url, 0);
 
                 var options = [
-                    { title: 'Авто', url: stream.url, height: 0 },
+                    { title: 'Авто', url: url, height: 0 },
                     { title: 'Найкраща', url: list[list.length - 1].url, height: 'max' }
                 ].concat(list);
 
                 select('Якість', options, 'content', function (quality) {
-                    launch(season, index, quality.url, quality.height);
+                    enqueue(queue, current, quality.url, quality.height);
                 });
             });
         });
     }
 
-    function launch(season, index, url, height) {
-        var playlist = season.map(function (entry, i) {
+    function enqueue(queue, current, url, height) {
+        // зовнішній плеєр приймає в черзі лише готові посилання
+        var external = Lampa.Storage.field('player') !== 'inner';
+
+        // повільне джерело і вбудований плеєр: кожне посилання запитаємо, коли дійде черга
+        if (!DataSource.instant && !external) return launch(queue, current, url, height, null, external);
+
+        var stale = ticket();
+        resolveAll(queue, function (urls) {
+            if (!stale()) launch(queue, current, url, height, urls, external);
+        });
+    }
+
+    function launch(queue, current, url, height, urls, external) {
+        var run = uid + '.' + (++launches);
+        var taken = Object.create(null);
+        var playlist = [], first = {}, skipped = 0;
+
+        function wanted() {
+            if (!Lampa.Player.opened()) return false;
+
+            var now = typeof Lampa.Player.playdata === 'function' && Lampa.Player.playdata();
+            return !now || now.familyRun === run;
+        }
+
+        queued = {};
+        outside = false;
+
+        queue.forEach(function (entry, i) {
             var item = entry.item;
-            var video = { title: playTitle(item), timeline: timeline(card, item.season, item.episode), family: uid };
+            var ready = urls ? urls[i] : '';
+
+            // зіпсоване посилання не потрапляє в чергу й не заважає іншим серіям
+            if (entry !== current && urls && !ready) return skipped++;
+
+            var video = { title: playTitle(item), timeline: timeline(card, item.season, item.episode), family: uid, familyRun: run };
+            var position = playlist.length;
+
+            function mark(address) {
+                return distinct(address, position, taken);
+            }
 
             if (series) {
                 video.season = item.season;
                 video.episode = item.episode;
+                queued[video.timeline.hash] = key(item);
             }
-            video.url = i === index ? url : playlistUrl(video, entry.variant, height);
-            return video;
+
+            if (entry === current) video.url = mark(url);
+            else if (urls && (external || !height)) video.url = mark(ready);
+            else video.url = lazyUrl(video, entry.variant, height, mark, wanted);
+
+            playlist.push(video);
+
+            // копія, щоб плейлист не посилався сам на себе
+            if (entry === current) Object.keys(video).forEach(function (k) { first[k] = video[k]; });
         });
 
-        // копія, щоб плейлист не посилався сам на себе
-        var first = {};
-        Object.keys(playlist[index]).forEach(function (k) { first[k] = playlist[index][k]; });
         if (playlist.length > 1) first.playlist = playlist;
+        if (skipped) Lampa.Noty.show('Пропущено серій без робочого посилання: ' + skipped);
 
         Lampa.Storage.set(store, chosen);
         if (card.id && (card.poster_path || card.backdrop_path || card.img)) Lampa.Favorite.add('history', card, 100);
@@ -1012,17 +1153,32 @@ function Screen(object) {
     /* ----- події Lampa ----- */
 
     function onTimeline(e) {
+        if (!alive || !e.data || !e.data.road) return;
+
         var element = byHash[e.data.hash];
         if (element) element.toggleClass('mv__row--seen', e.data.road.percent >= SEEN);
+
+        // зовнішній плеєр не повідомляє про перемикання, тож дивимось, чий таймкод він повернув
+        if (outside && queued[e.data.hash]) {
+            playing = queued[e.data.hash];
+            returnFocus();
+        }
     }
 
     function onStart(data) {
-        if (data && data.family === uid && series) playing = data.season + 'x' + data.episode;
+        if (alive && series && data && data.family === uid) playing = data.season + 'x' + data.episode;
     }
 
-    // після плеєра фокус стає на останню серію, навіть якщо плейлист пішов далі
-    function onClose() {
-        setTimeout(function () {
+    function onExternal(data) {
+        if (alive && data && data.family === uid) outside = true;
+    }
+
+    // після плеєра фокус стає на останню серію, навіть якщо черга пішла далі
+    function returnFocus() {
+        clearTimeout(focusTimer);
+
+        // пауза, бо під час перемикання серій плеєр закривається й одразу відкривається знову
+        focusTimer = setTimeout(function () {
             if (!alive || !playing || Lampa.Player.opened()) return;
 
             var found = focusEpisode(playing);
@@ -1052,7 +1208,8 @@ function Screen(object) {
 
         Lampa.Timeline.listener.follow('update', onTimeline);
         Lampa.Player.listener.follow('start', onStart);
-        Lampa.Player.listener.follow('destroy', onClose);
+        Lampa.Player.listener.follow('destroy', returnFocus);
+        Lampa.Player.listener.follow('external', onExternal);
 
         complete(function () {
             var names = null, waiting = false;
@@ -1112,15 +1269,31 @@ function Screen(object) {
     this.stop = function () {};
     this.destroy = function () {
         alive = false;
-        Lampa.Timeline.listener.remove('update', onTimeline);
-        Lampa.Player.listener.remove('start', onStart);
-        Lampa.Player.listener.remove('destroy', onClose);
+        request++;
+        clearTimeout(focusTimer);
+        unfollow(Lampa.Timeline.listener, 'update', onTimeline);
+        unfollow(Lampa.Player.listener, 'start', onStart);
+        unfollow(Lampa.Player.listener, 'destroy', returnFocus);
+        unfollow(Lampa.Player.listener, 'external', onExternal);
         scroll.destroy();
         html.remove();
     };
 }
 
 /* ===================== 5. КНОПКИ, МЕНЮ, ТРЕЙЛЕРИ ===================== */
+
+var asked = 0;      // номер останнього запиту списку чи трейлерів
+
+// чи встиг користувач піти далі, поки відповідала мережа
+function latest(controller) {
+    var number = ++asked;
+    var activity = Lampa.Activity.active().activity;
+
+    return function () {
+        return number !== asked || Lampa.Player.opened() ||
+            Lampa.Controller.enabled().name !== controller || Lampa.Activity.active().activity !== activity;
+    };
+}
 
 function open(card) {
     Lampa.Activity.push({ url: '', title: 'Family Media', component: 'my_videos', movie: card, page: 1 });
@@ -1129,8 +1302,10 @@ function open(card) {
 // увесь список: відкривається з бокового меню
 function openList() {
     var back = Lampa.Controller.enabled().name;
+    var stale = latest(back);
 
     DataSource.list(function (list, error) {
+        if (stale()) return;
         if (!list) return Lampa.Noty.show(error);
 
         var items = list.map(function (entry) {
@@ -1174,9 +1349,12 @@ function openTrailers(card) {
     var languages = ['uk', 'en', card.original_language].filter(Boolean).join(',');
     var url = Lampa.TMDB.api(type + '/' + card.id + '/videos?api_key=' + Lampa.TMDB.key() +
         '&language=uk&include_video_language=' + languages);
+    var stale = latest(back);
 
     load(url, function (text) {
         var list;
+
+        if (stale()) return;
 
         try { list = JSON.parse(text).results || []; }
         catch (e) { return Lampa.Noty.show('Не вдалося прочитати список трейлерів'); }
@@ -1207,29 +1385,52 @@ function openTrailers(card) {
             Lampa.Player.playlist([video]);
         });
     }, function () {
+        if (stale()) return;
         Lampa.Noty.show('Не вдалося отримати трейлери, перевірте інтернет');
     });
 }
 
-// Lampa повідомляє, що картка відкрилась: додаємо свою кнопку
+// Lampa повідомляє, що картка відкрилась: додаємо свої кнопки
 Lampa.Listener.follow('full', function (e) {
     if (e.type !== 'complite') return;
 
-    var box = e.object.activity.render().find('.full-start-new__buttons');
-    if (box.find('.my-trailers').length) return;
+    var render = e.object.activity.render();
 
-    // список джерел Lampa: звідси кнопку можна закріпити довгим натисканням
-    var sources = e.object.activity.render().find('.buttons--container');
+    // головний ряд кнопок: у нових збірках, а далі в старих і в темах
+    var row = render.find('.full-start-new__buttons');
+    if (!row.length) row = render.find('.full-start__buttons');
+    row = row.first();
 
-    var button = $('<div class="full-start__button selector my-videos" data-subtitle="Власний список films.json"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 4l13 8-13 8z"/></svg><span>Family Media</span></div>');
+    // щоб після повернення пульт лишався на нашій кнопці, а не стрибав на «Дивитись»
+    function remember(button) {
+        button.on('hover:focus hover:enter hover:touch', function () {
+            var start = e.link && e.link.items && e.link.items[0];
+            if (start) start.last = button[0];
+        });
+    }
 
-    button.on('hover:enter', function () { open(e.data.movie); });
-    sources.prepend(button);
+    if (!render.find('.my-videos').length) {
+        // список джерел Lampa: звідси кнопку можна закріпити довгим натисканням
+        var sources = render.find('.buttons--container').first();
+        var button = $('<div class="full-start__button selector my-videos" data-subtitle="Власний список films.json"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 4l13 8-13 8z"/></svg><span>Family Media</span></div>');
 
-    var trailers = $('<div class="full-start__button selector my-trailers"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M10 9l5 3-5 3z" fill="currentColor"/></svg><span>Мої трейлери</span></div>');
+        button.on('hover:enter', function () { open(e.data.movie); });
 
-    trailers.on('hover:enter', function () { openTrailers(e.data.movie); });
-    box.append(trailers);
+        // список джерел відкривається кнопкою «Дивитись»; без неї ставимо кнопку в головний ряд
+        if (sources.length && (render.find('.button--play').length || !row.length)) sources.prepend(button);
+        else {
+            row.append(button);
+            remember(button);
+        }
+    }
+
+    if (!render.find('.my-trailers').length) {
+        var trailers = $('<div class="full-start__button selector my-trailers"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M10 9l5 3-5 3z" fill="currentColor"/></svg><span>Мої трейлери</span></div>');
+
+        trailers.on('hover:enter', function () { openTrailers(e.data.movie); });
+        remember(trailers);
+        row.append(trailers);
+    }
 });
 
 if (window.appready) register();
