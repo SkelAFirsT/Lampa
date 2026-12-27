@@ -1,17 +1,42 @@
 /*
- * Family Media для Lampa. Версія 0.9
+ * Family Media для Lampa. Версія 1.0
  *
- * Файл складається з двох незалежних частин:
- *   1. СИНХРОНІЗАЦІЯ таймкодів між пристроями (потрібен свій сервер, див. README.md)
- *   2. МОЇ ВІДЕО: кнопка в картці фільму чи серіалу, відео беруться з films.json
+ * Самодостатній сімейний медіа-плагін: показує лише відео з вашого списку films.json.
+ *
+ * Будова файлу:
+ *   0. Спільні помічники
+ *   1. Синхронізація таймкодів та історії (необов'язкова, потрібен свій сервер)
+ *   2. Джерело даних DataSource (films.json)
+ *   3. Відео: якість, плейлист, інформація про тайтл
+ *   4. Екран
+ *   5. Кнопки, меню, трейлери
  */
+(function () {
+'use strict';
+
+if (window.family_media_started) return;
+window.family_media_started = true;
+
+/* ===================== 0. СПІЛЬНІ ПОМІЧНИКИ ===================== */
+var VERSION = '1.0';
+
+// адреса самого файлу: визначається лише під час завантаження
+var SCRIPT = document.currentScript ? document.currentScript.src : '';
+
+// Lampa інколи повертає JSON рядком замість об'єкта
+function readJson(key, fallback) {
+    var value = Lampa.Storage.get(key, '');
+
+    if (typeof value === 'string') {
+        try { value = JSON.parse(value); }
+        catch (e) { return fallback; }
+    }
+    return value && typeof value === 'object' ? value : fallback;
+}
 
 /* ===================== 1. СИНХРОНІЗАЦІЯ ===================== */
 (function () {
     'use strict';
-
-    if (window.my_sync_started) return;
-    window.my_sync_started = true;
 
     var DELAY = 60000;          // як часто відправляти під час перегляду
     var queue = {};             // hash -> запис, який ще не відправлено
@@ -32,8 +57,7 @@
     // окремий прогрес для кожної людини: однакова назва профілю = спільні таймкоди
     // простір = обліковий запис CUB, всередині нього профіль (тато, мама, дитина)
     function account() {
-        var data = Lampa.Storage.get('account', '{}');
-        return data && typeof data === 'object' ? data : {};
+        return readJson('account', {});
     }
 
     function space() {
@@ -69,7 +93,7 @@
     }
 
     function localHistory() {
-        var data = Lampa.Storage.get('favorite', '{}') || {};
+        var data = readJson('favorite', {});
         return { ids: data.history || [], cards: data.card || [] };
     }
 
@@ -156,7 +180,7 @@
     }
 
     function apply(items) {
-        var local = Lampa.Storage.get(Lampa.Timeline.filename(), {});
+        var local = readJson(Lampa.Timeline.filename(), {});
 
         applyHistory(items.filter(function (item) { return item.hash.indexOf('h:') === 0; }));
 
@@ -190,9 +214,9 @@
             var received = (data.items || []).length;
             apply(data.items || []);
 
-            var local = Lampa.Storage.get(Lampa.Timeline.filename(), {});
+            var local = readJson(Lampa.Timeline.filename(), {});
             // якщо ця локальна історія вже належала іншому профілю, старі записи не копіюємо
-            var owners = Lampa.Storage.get('my_sync_owners', '{}') || {};
+            var owners = readJson('my_sync_owners', {});
             var file = Lampa.Timeline.filename();
 
             if (!owners[file] || owners[file] === asked) {
@@ -280,540 +304,934 @@
     });
 })();
 
-/* ===================== 2. МОЇ ВІДЕО ===================== */
-(function () {
-    'use strict';
-
-    if (window.my_videos_started) return;
-    window.my_videos_started = true;
-
-    // films.json лежить поруч із цим файлом
-    var SCRIPT = document.currentScript ? document.currentScript.src : '';
-    var LIST_URL = SCRIPT.replace(/[^\/]*(\?.*)?$/, '') + 'films.json';
-
-    // GET-запит, повертає текст відповіді
-    function load(url, done, fail) {
-        var xhr = new XMLHttpRequest();
-        xhr.open('GET', url, true);
-        xhr.timeout = 15000;
-        xhr.onload = function () {
-            if (xhr.status === 200) done(xhr.responseText);
-            else fail();
-        };
-        xhr.onerror = xhr.ontimeout = fail;
-        xhr.send();
-    }
-
-    // щоб "Big Buck Bunny" і "big  buck-bunny!" вважались однаковими
-    function normalize(text) {
-        return String(text || '').toLowerCase().replace(/[’'ʼ`]/g, '').replace(/[\s.,:;!?()\[\]"«»_-]+/g, ' ').trim();
-    }
-
-    // шукаємо картку у списку: спочатку за номером TMDB, потім за будь-якою з назв
-    function find(list, card, known) {
-        var type = card.original_name ? 'tv' : 'movie';
-        var names = [card.title, card.original_title, card.name, card.original_name].concat(known || []).map(normalize).filter(Boolean);
-
-        return list.filter(function (entry) {
-            if ((entry.type || 'movie') !== type) return false;
-            if (entry.tmdb) return entry.tmdb === card.id;
-
-            return [entry.title].concat(entry.titles || []).some(function (t) {
-                return names.indexOf(normalize(t)) >= 0;
-            });
-        })[0];
-    }
-
-    // таймкод у тому ж форматі, що й у самій Lampa, тому позначки перегляду видно в картці
-    function timeline(card, season, episode) {
-        var key = episode
-            ? [season, season > 10 ? ':' : '', episode, card.original_name].join('')
-            : card.original_title || card.original_name;
-
-        return Lampa.Timeline.view(Lampa.Utils.hash(key), Lampa.Timeline.link(card, season, episode));
-    }
-
-    // варіанти якості з головного HLS-плейлиста, від найменшої до найбільшої
-    function variants(text, base) {
-        // звук окремою доріжкою: пряме посилання на якість було б німим
-        if (/#EXT-X-MEDIA:.*TYPE=AUDIO.*URI=/.test(text)) return [];
-
-        var lines = text.split(/\r?\n/), found = {};
-
-        for (var i = 0; i < lines.length; i++) {
-            var m = /^#EXT-X-STREAM-INF:.*RESOLUTION=\d+x(\d+)/.exec(lines[i]);
-            var next = (lines[i + 1] || '').trim();
-            if (m && next && next.charAt(0) !== '#') found[m[1]] = new URL(next, base).href;
-        }
-
-        return Object.keys(found).sort(function (a, b) { return a - b; }).map(function (h) {
-            return { title: h + 'p', url: found[h] };
-        });
-    }
-
-    // вікно зі списком; back = куди повернути керування після закриття
-    function select(title, items, back, onSelect) {
-        Lampa.Select.show({
-            title: title,
-            items: items,
-            onSelect: function (item) {
-                Lampa.Controller.toggle(back);
-                onSelect(item);
-            },
-            onBack: function () {
-                Lampa.Controller.toggle(back);
-            }
-        });
-    }
-
-    function play(title, url, time) {
-        var item = { title: title, url: url, timeline: time };
-
-        Lampa.Player.play(item);
-        Lampa.Player.playlist([item]);
-    }
-
-    function chooseQuality(title, url, time, back) {
-        function show(list) {
-            var items = [{ title: 'Авто', url: url }];
-            if (list.length) items.push({ title: 'Найкраща', url: list[list.length - 1].url });
-            select('Якість', items.concat(list), back, function (q) { play(title, q.url, time); });
-        }
-
-        // для звичайного mp4 вибирати нічого
-        if (!/\.m3u8(\?|$)/.test(url)) return play(title, url, time);
-
-        load(url, function (text) { show(variants(text, url)); }, function () { show([]); });
-    }
-
-    /* ---------- інформація про тайтл: TMDB та AniList ---------- */
-
-    function isAnime(card) {
-        var genres = (card.genre_ids || []).concat((card.genres || []).map(function (g) { return g.id; }));
-        return card.original_language === 'ja' && genres.indexOf(16) >= 0;
-    }
-
-    // інші назви з TMDB
-    function tmdbNames(card, done) {
-        var type = card.original_name ? 'tv' : 'movie';
-
-        if (!card.id || (card.source && card.source !== 'tmdb' && card.source !== 'cub')) return done([]);
-
-        load(Lampa.TMDB.api(type + '/' + card.id + '/alternative_titles?api_key=' + Lampa.TMDB.key()), function (text) {
-            var data;
-            try { data = JSON.parse(text); } catch (e) { return done([]); }
-            done((data.results || data.titles || []).map(function (t) { return t.title; }));
-        }, function () { done([]); });
-    }
-
-    // назви, оцінка та наступна серія з AniList (лише для аніме)
-    function anilist(card, done) {
-        if (!isAnime(card)) return done(null);
-
-        var year = parseInt(card.first_air_date || card.release_date, 10);
-        var query = 'query ($search: String) { Page(perPage: 5) { media(search: $search, type: ANIME, sort: SEARCH_MATCH) {' +
-            ' title { romaji english native } synonyms averageScore startDate { year } nextAiringEpisode { episode airingAt } } } }';
-        var xhr = new XMLHttpRequest();
-
-        xhr.open('POST', 'https://graphql.anilist.co', true);
-        xhr.timeout = 15000;
-        xhr.setRequestHeader('Content-Type', 'application/json');
-        xhr.onload = function () {
-            var found;
-            try {
-                // щоб не сплутати з іншим аніме, рік початку має збігатися (плюс-мінус один)
-                found = JSON.parse(xhr.responseText).data.Page.media.filter(function (m) {
-                    return !year || Math.abs((m.startDate.year || 0) - year) <= 1;
-                })[0];
-            } catch (e) {}
-            done(found || null);
-        };
-        xhr.onerror = xhr.ontimeout = function () { done(null); };
-        xhr.send(JSON.stringify({ query: query, variables: { search: card.original_name || card.original_title } }));
-    }
-
-    // чекаємо на обидва сервіси і збираємо все разом
-    function details(card, done) {
-        var names = null, anime, waiting = 2;
-
-        function finish() {
-            if (--waiting) return;
-
-            var all = [card.title, card.name, card.original_title, card.original_name].concat(names);
-            if (anime) all = all.concat([anime.title.romaji, anime.title.english, anime.title.native], anime.synonyms);
-
-            var seen = {};
-            done(all.filter(function (n) {
-                var key = normalize(n);
-                if (!key || seen[key]) return false;
-                return (seen[key] = true);
-            }), anime);
-        }
-
-        tmdbNames(card, function (list) { names = list; finish(); });
-        anilist(card, function (found) { anime = found; finish(); });
-    }
-
-    /* ---------- варіанти відтворення ---------- */
-
-    // запис із одним url і запис зі списком variants зводимо до одного вигляду
-    function variantsOf(item) {
-        var list = item.variants || [{ source: item.source, voice: item.voice, url: item.url }];
-
-        return list.filter(function (v) { return v.url; }).map(function (v) {
-            return { source: v.source || 'Основне', voice: v.voice || 'Без назви', url: v.url };
-        });
-    }
-
-    function unique(list) {
-        return list.filter(function (value, i) { return list.indexOf(value) === i; });
-    }
-
-    var STYLE = '<style id="my-videos-style">' +
-        '.mv{padding:1.5em}' +
-        '.mv__head{display:flex;gap:1.2em;align-items:flex-end;margin-bottom:1.4em}' +
-        '.mv__poster{width:8em;height:12em;flex-shrink:0;border-radius:.8em;object-fit:cover;background:linear-gradient(160deg,#2f6f6a,#1d2740)}' +
-        '.mv__title{font-size:2em;font-weight:700;line-height:1.15}' +
-        '.mv__info{opacity:.6;margin-top:.4em}' +
-        '.mv__tabs{display:flex;flex-wrap:wrap;gap:.6em;margin-bottom:1.1em}' +
-        '.mv__tab{padding:.45em 1.1em;border-radius:2em;background:rgba(255,255,255,.08)}' +
-        '.mv__tab.active{background:rgba(255,255,255,.25);font-weight:700}' +
-        '.mv__row{display:flex;gap:1em;align-items:center;padding:.9em 1em;margin-bottom:.6em;border-radius:.9em;background:rgba(255,255,255,.07)}' +
-        '.mv__num{width:2.6em;height:2.6em;flex-shrink:0;display:flex;align-items:center;justify-content:center;border-radius:50%;background:rgba(255,255,255,.12);font-weight:700}' +
-        '.mv__body{flex:1;min-width:0}' +
-        '.mv__name{font-size:1.15em;margin-bottom:.45em}' +
-        '.mv__row .time-line{display:block}.mv__row .time-line.hide{display:none}' +
-        '.mv__tab.focus,.mv__row.focus{background:#fff;color:#000}' +
-        '.mv__row.focus .mv__num{background:rgba(0,0,0,.1)}' +
-        '.mv__empty{opacity:.7}' +
-        '.mv__about{margin-bottom:1.2em;line-height:1.5;opacity:.8}' +
-        '.mv__label{opacity:.6;margin-right:.3em;align-self:center}' +
-        '</style>';
-
-    // наш власний екран зі списком відео
-    function Screen(object) {
-        var self = this;
-        var card = object.movie;
-        var scroll = new Lampa.Scroll({ mask: true, over: true, step: 250 });
-        var html = $('<div></div>');
-        var body = $('<div class="mv"></div>');
-        var rows = $('<div></div>');
-        var last = null;
-        var alive = true;
-        var name = card.title || card.name;
-
-        // пульт, миша й дотик: прокручуємо список до вибраного елемента
-        function selectable(element, enter) {
-            element.on('hover:focus', function () {
-                last = element[0];
-                scroll.update(element, true);
-            });
-            element.on('hover:enter', enter);
-            return element;
-        }
-
-        function header() {
-            var head = $('<div class="mv__head"></div>');
-            var year = String(card.release_date || card.first_air_date || '').slice(0, 4);
-            var poster = card.poster_path ? Lampa.TMDB.image('t/p/w300' + card.poster_path) : card.img;
-            var image = $('<img class="mv__poster">');
-            var text = $('<div></div>');
-
-            if (poster) image.attr('src', poster);
-            text.append($('<div class="mv__title"></div>').text(name));
-            text.append($('<div class="mv__info"></div>').text([year, card.original_title || card.original_name].filter(Boolean).join(' · ')));
-            head.append(image).append(text);
-            body.append(head);
-        }
-
-        var about = $('<div class="mv__about"></div>');
-        var seasons = $('<div></div>');
-        var sources = $('<div></div>');
-        var voices = $('<div></div>');
-        var store = 'my_videos_choice_' + (card.original_name ? 'tv_' : 'movie_') + (card.id || normalize(card.title || card.name));
-        var chosen = {};        // вибрані сезон, джерело та озвучка
-        var items = [];         // усі серії (або один фільм)
-
-        // ряд вкладок; показуємо лише коли є з чого вибирати
-        function bar(holder, label, key, values, text) {
-            holder.empty();
-            if (values.indexOf(chosen[key]) < 0) chosen[key] = values[0];
-            if (values.length < 2) return;
-
-            var line = $('<div class="mv__tabs"></div>').append($('<div class="mv__label"></div>').text(label));
-
-            values.forEach(function (value) {
-                var tab = $('<div class="mv__tab selector"></div>').text(text ? text(value) : value);
-
-                if (value === chosen[key]) {
-                    tab.addClass('active');
-                    if (last && last.getAttribute && last.getAttribute('data-tab') === key) last = tab[0];
-                }
-                tab.attr('data-tab', key);
-
-                line.append(selectable(tab, function () {
-                    chosen[key] = value;
-                    Lampa.Storage.set(store, chosen);   // пам'ятаємо вибір для цього тайтлу
-                    last = tab[0];
-                    draw();
-                    self.start();
-                }));
-            });
-            holder.append(line);
-        }
-
-        function row(item, variant) {
-            var time = timeline(card, item.season, item.episode);
-            var element = $('<div class="mv__row selector"><div class="mv__num"></div><div class="mv__body"><div class="mv__name"></div></div></div>');
-
-            element.find('.mv__num').text(item.episode || '▶');
-            element.find('.mv__name').text(item.title);
-            // смужка прогресу від самої Lampa: спільна для всіх джерел та озвучок
-            element.find('.mv__body').append(Lampa.Timeline.render(time));
-
-            selectable(element, function () {
-                var title = item.episode ? name + ' · ' + item.title : name;
-                chooseQuality(title, variant.url, timeline(card, item.season, item.episode), 'content');
-            });
-            rows.append(element);
-        }
-
-        function draw() {
-            var numbers = unique(items.map(function (i) { return i.season || 0; }));
-            bar(seasons, 'Сезон', 'season', numbers, String);
-
-            var current = items.filter(function (i) { return (i.season || 0) === chosen.season; });
-            var all = [].concat.apply([], current.map(function (i) { return i.variants; }));
-
-            bar(sources, 'Джерело', 'source', unique(all.map(function (v) { return v.source; })));
-            bar(voices, 'Озвучка', 'voice', unique(all.filter(function (v) {
-                return v.source === chosen.source;
-            }).map(function (v) { return v.voice; })));
-
-            rows.empty();
-            current.forEach(function (item) {
-                var variant = item.variants.filter(function (v) {
-                    return v.source === chosen.source && v.voice === chosen.voice;
-                })[0];
-                if (variant) row(item, variant);
-            });
-        }
-
-        function fill(entry) {
-            var list = entry.episodes || [entry];
-
-            items = list.map(function (ep) {
-                return {
-                    season: entry.episodes ? ep.season : 0,
-                    episode: entry.episodes ? ep.episode : 0,
-                    title: entry.episodes ? ep.title || 'Серія ' + ep.episode : 'Дивитись',
-                    variants: variantsOf(ep)
-                };
-            }).filter(function (i) { return i.variants.length; }).sort(function (a, b) {
-                return a.season - b.season || a.episode - b.episode;
-            });
-
-            var saved = Lampa.Storage.get(store, {});
-            chosen = { season: saved.season, source: saved.source, voice: saved.voice };
-            draw();
-        }
-
-        function showAbout(names, anime) {
-            var lines = [];
-
-            if (anime && anime.averageScore) lines.push('Оцінка AniList: ' + anime.averageScore + ' зі 100');
-            if (anime && anime.nextAiringEpisode) {
-                lines.push('Серія ' + anime.nextAiringEpisode.episode + ' виходить ' +
-                    new Date(anime.nextAiringEpisode.airingAt * 1000).toLocaleDateString('uk-UA'));
-            }
-            if (names.length > 1) lines.push('Інші назви: ' + names.slice(1, 9).join(' / '));
-            if (card.overview) lines.push(card.overview);
-
-            lines.forEach(function (line) { about.append($('<div></div>').text(line)); });
-        }
-
-        function ready(message) {
-            if (!alive) return;
-            if (message) rows.append($('<div class="mv__empty"></div>').text(message));
-            self.activity.loader(false);
-            self.activity.toggle();
-        }
-
-        this.create = function () {
-            if (!$('#my-videos-style').length) $('head').append(STYLE);
-
-            header();
-            body.append(about).append(seasons).append(sources).append(voices).append(rows);
-            scroll.minus();
-            scroll.append(body);
-            html.append(scroll.render());
-            this.activity.loader(true);
-
-            details(card, function (names, anime) {
-                if (!alive) return;
-                showAbout(names, anime);
-
-                // ?t=... щоб зміни у films.json підхоплювались одразу
-                load(LIST_URL + '?t=' + Date.now(), function (text) {
-                    var list, entry;
-
-                    if (!alive) return;
-                    try {
-                        list = JSON.parse(text);
-                        entry = find(list, card, names);
-                        if (entry) fill(entry);
-                    }
-                    catch (e) { return ready('Помилка у films.json: перевірте коми та лапки'); }
-
-                    ready(entry ? '' : 'Цього тайтлу поки немає у films.json');
-                }, function () {
-                    ready('Не вдалося завантажити films.json');
-                });
-            });
-        };
-
-        this.start = function () {
-            function move(direction, otherwise) {
-                return function () {
-                    if (Navigator.canmove(direction)) Navigator.move(direction);
-                    else if (otherwise) Lampa.Controller.toggle(otherwise);
-                };
-            }
-
-            Lampa.Controller.add('content', {
-                toggle: function () {
-                    Lampa.Controller.collectionSet(scroll.render());
-                    Lampa.Controller.collectionFocus(last, scroll.render());
-                },
-                left: move('left', 'menu'),
-                right: move('right'),
-                up: move('up', 'head'),
-                down: move('down'),
-                back: function () { Lampa.Activity.backward(); }
-            });
-            Lampa.Controller.toggle('content');
-        };
-
-        this.render = function () { return html; };
-        this.pause = function () {};
-        this.stop = function () {};
-        this.destroy = function () {
-            alive = false;
-            scroll.destroy();
-            html.remove();
-        };
-    }
-
-    function open(card) {
-        Lampa.Activity.push({ url: '', title: 'Family Media', component: 'my_videos', movie: card, page: 1 });
-    }
-
-    // увесь список films.json: відкривається з бокового меню
-    function openList() {
-        var back = Lampa.Controller.enabled().name;
-
-        load(LIST_URL + '?t=' + Date.now(), function (text) {
-            var list;
-
-            try { list = JSON.parse(text); }
-            catch (e) { return Lampa.Noty.show('Помилка у films.json: перевірте коми та лапки'); }
-
-            var items = list.map(function (entry) {
-                return { title: entry.title || 'Без назви', subtitle: entry.type === 'tv' ? 'Серіал' : 'Фільм', entry: entry };
-            });
-
-            select('Family Media', items, back, function (item) {
-                var entry = item.entry;
-                var card = { id: entry.tmdb || 0, title: entry.title };
-
-                // Lampa відрізняє серіал від фільму за полем original_name
-                if (entry.type === 'tv') card.name = card.original_name = entry.original || entry.title;
-                else card.original_title = entry.original || entry.title;
-
-                open(card);
-            });
-        }, function () {
-            Lampa.Noty.show('Не вдалося завантажити films.json');
-        });
-    }
-
-    function register() {
-        var icon = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 4l13 8-13 8z"/></svg>';
-
-        Lampa.Component.add('my_videos', Screen);
-        Lampa.Menu.addButton(icon, 'Family Media', openList);
-        Lampa.Noty.show('Family Media 0.9 завантажено');
-    }
-
-    if (window.appready) register();
-    else Lampa.Listener.follow('app', function (e) { if (e.type === 'ready') register(); });
-
-    /* ---------- трейлери: офіційний список відео з TMDB, відтворення з YouTube ---------- */
-
-    var LANGS = { uk: 'Українською', en: 'Англійською', ja: 'Японською', ko: 'Корейською' };
-    var KINDS = { Trailer: 'Трейлер', Teaser: 'Тизер' };
-
-    function openTrailers(card) {
-        var back = Lampa.Controller.enabled().name;
-        var type = card.original_name ? 'tv' : 'movie';
-        var languages = ['uk', 'en', card.original_language].filter(Boolean).join(',');
-        var url = Lampa.TMDB.api(type + '/' + card.id + '/videos?api_key=' + Lampa.TMDB.key() +
-            '&language=uk&include_video_language=' + languages);
+/* ===================== 2. ДЖЕРЕЛО ДАНИХ ===================== */
+
+// GET-запит, повертає текст відповіді
+function load(url, done, fail) {
+    var xhr = new XMLHttpRequest();
+    xhr.open('GET', url, true);
+    xhr.timeout = 15000;
+    xhr.onload = function () {
+        if (xhr.status === 200) done(xhr.responseText);
+        else fail();
+    };
+    xhr.onerror = xhr.ontimeout = fail;
+    xhr.send();
+}
+
+// щоб "Big Buck Bunny" і "big  buck-bunny!" вважались однаковими
+function normalize(text) {
+    return String(text || '').toLowerCase().replace(/[’'ʼ`]/g, '').replace(/[\s.,:;!?()\[\]"«»_-]+/g, ' ').trim();
+}
+
+/*
+ * Увесь інтерфейс отримує дані лише через цей об'єкт. Щоб змінити джерело,
+ * перепишіть його методи, не чіпаючи екран.
+ *
+ *   list(callback)                        callback(записи, помилка)   для меню
+ *   getEntry(card, knownNames, callback)  callback(entry, помилка)    для картки
+ *   resolveStream(variant, callback)      callback(stream, помилка)   перед відтворенням
+ *
+ *   entry   = { series: true|false, items: [{ season, episode, title, variants: [...] }] }
+ *   variant = { source: 'Джерело', voice: 'Озвучка', url: '...' }
+ *   stream  = { url: '...' }
+ *
+ * Якщо тайтлу немає, getEntry повертає callback(null) без тексту помилки.
+ */
+var DataSource = {
+    // true: resolveStream відповідає одразу, без запитів у мережу
+    instant: true,
+
+    // своя адреса з налаштувань, інакше films.json поруч із плагіном
+    url: function () {
+        var own = String(Lampa.Storage.get('family_list_url', '') || '').trim();
+        var url = own || (SCRIPT ? SCRIPT.split('?')[0].replace(/[^\/]*$/, '') + 'films.json' : '');
+
+        // ?t=... щоб зміни у списку підхоплювались одразу
+        return url ? url + (url.indexOf('?') < 0 ? '?' : '&') + 't=' + Date.now() : '';
+    },
+
+    list: function (callback) {
+        var url = this.url();
+
+        if (!url) return callback(null, 'Вкажіть адресу films.json у налаштуваннях Family Media');
 
         load(url, function (text) {
             var list;
 
-            try { list = JSON.parse(text).results || []; }
-            catch (e) { return Lampa.Noty.show('Не вдалося прочитати список трейлерів'); }
+            try { list = JSON.parse(text); }
+            catch (e) {}
 
-            // спочатку українські, далі трейлери перед тизерами, новіші вище
-            function rank(v) {
-                return (v.iso_639_1 === 'uk' ? 0 : 2) + (v.type === 'Trailer' ? 0 : 1);
-            }
-
-            var items = list.filter(function (v) {
-                return v.site === 'YouTube' && KINDS[v.type] && v.key;
-            }).sort(function (a, b) {
-                return rank(a) - rank(b) || String(b.published_at || '').localeCompare(String(a.published_at || ''));
-            }).map(function (v) {
-                return {
-                    title: v.name || KINDS[v.type],
-                    subtitle: KINDS[v.type] + ' · ' + (LANGS[v.iso_639_1] || v.iso_639_1),
-                    url: 'https://www.youtube.com/watch?v=' + v.key
-                };
-            });
-
-            if (!items.length) return Lampa.Noty.show('Для цього тайтлу трейлерів у TMDB немає');
-
-            select('Трейлери', items, back, function (item) {
-                var video = { title: item.title, url: item.url };
-
-                Lampa.Player.play(video);
-                Lampa.Player.playlist([video]);
-            });
+            if (!Array.isArray(list)) return callback(null, 'Помилка у films.json: перевірте дужки, коми та лапки');
+            callback(list.filter(Boolean));
         }, function () {
-            Lampa.Noty.show('Не вдалося отримати трейлери, перевірте інтернет');
+            callback(null, 'Не вдалося завантажити films.json');
+        });
+    },
+
+    // шукаємо картку у списку: спочатку за номером TMDB, потім за будь-якою з назв
+    getEntry: function (card, knownNames, callback) {
+        var self = this;
+
+        self.list(function (list, error) {
+            if (!list) return callback(null, error);
+
+            var type = card.original_name ? 'tv' : 'movie';
+            var names = [card.title, card.original_title, card.name, card.original_name]
+                .concat(knownNames || []).map(normalize).filter(Boolean);
+
+            var found = list.filter(function (entry) {
+                if ((entry.type || 'movie') !== type) return false;
+                if (entry.tmdb) return entry.tmdb === card.id;
+
+                return [entry.title, entry.original].concat(entry.titles || []).some(function (title) {
+                    return title && names.indexOf(normalize(title)) >= 0;
+                });
+            })[0];
+
+            callback(found ? self.prepare(found) : null);
+        });
+    },
+
+    // зводимо запис із films.json до вигляду, який розуміє екран
+    prepare: function (entry) {
+        var series = Array.isArray(entry.episodes);
+
+        var items = (series ? entry.episodes : [entry]).map(function (ep, index) {
+            var list = ep.variants || [{ source: ep.source, voice: ep.voice, url: ep.url }];
+
+            return {
+                season: series ? Number(ep.season) || 1 : 0,
+                episode: series ? Number(ep.episode) || index + 1 : 0,
+                title: series ? ep.title || '' : '',
+                variants: list.filter(function (v) { return v && v.url; }).map(function (v) {
+                    return { source: v.source || 'Основне', voice: v.voice || 'Без назви', url: v.url };
+                })
+            };
+        }).filter(function (item) {
+            return item.variants.length;
+        }).sort(function (a, b) {
+            return a.season - b.season || a.episode - b.episode;
+        });
+
+        return { series: series, items: items };
+    },
+
+    resolveStream: function (variant, callback) {
+        callback({ url: variant.url });
+    }
+};
+
+/* ===================== 3. ВІДЕО ===================== */
+
+// таймкод у тому ж форматі, що й у самій Lampa, тому позначки перегляду видно в картці
+function timeline(card, season, episode) {
+    // для серіалу Lampa бере спершу original_name, для фільму original_title
+    var key = episode
+        ? [season, season > 10 ? ':' : '', episode, card.original_name || card.original_title || card.name || card.title].join('')
+        : card.original_title || card.original_name || card.title || card.name;
+
+    return Lampa.Timeline.view(Lampa.Utils.hash(key), Lampa.Timeline.link(card, season, episode));
+}
+
+// варіанти якості з головного HLS-плейлиста, від найменшої до найбільшої
+function variants(text, base) {
+    // звук окремою доріжкою: пряме посилання на якість було б німим
+    if (/#EXT-X-MEDIA:.*TYPE=AUDIO.*URI=/.test(text)) return [];
+
+    var lines = text.split(/\r?\n/), found = {};
+
+    for (var i = 0; i < lines.length; i++) {
+        var m = /^#EXT-X-STREAM-INF:.*RESOLUTION=\d+x(\d+)/.exec(lines[i]);
+        var next = (lines[i + 1] || '').trim();
+
+        if (m && next && next.charAt(0) !== '#') {
+            try { found[m[1]] = new URL(next, base).href; }
+            catch (e) {}
+        }
+    }
+
+    return Object.keys(found).sort(function (a, b) { return a - b; }).map(function (h) {
+        return { title: h + 'p', height: Number(h), url: found[h] };
+    });
+}
+
+function qualities(url, done) {
+    if (!/\.m3u8(\?|$)/i.test(url)) return done([]);
+    load(url, function (text) { done(variants(text, url)); }, function () { done([]); });
+}
+
+// та сама висота або найближча менша; 'max' = найбільша; 0 = «Авто»
+function pickQuality(list, height, auto) {
+    if (!height || !list.length) return auto;
+    if (height === 'max') return list[list.length - 1].url;
+
+    var url = list[0].url;
+    list.forEach(function (q) {
+        if (q.height <= height) url = q.url;
+    });
+    return url;
+}
+
+// посилання для інших серій плейлиста
+function playlistUrl(video, variant, height) {
+    var direct = '';
+    // зовнішній плеєр приймає в плейлисті лише готові посилання
+    var external = Lampa.Storage.field('player') !== 'inner';
+
+    if (DataSource.instant) {
+        DataSource.resolveStream(variant, function (stream) { direct = stream ? stream.url : ''; });
+        if (!height || external) return direct;
+    }
+
+    // Lampa викличе цю функцію, коли дійде черга до серії
+    return function (call) {
+        DataSource.resolveStream(variant, function (stream, error) {
+            if (!stream) {
+                Lampa.Noty.show(error || 'Не вдалося отримати посилання');
+                video.url = '';
+                return call();
+            }
+            if (!height) {
+                video.url = stream.url;
+                return call();
+            }
+            qualities(stream.url, function (list) {
+                video.url = pickQuality(list, height, stream.url);
+                call();
+            });
+        });
+    };
+}
+
+/* ---------- інформація про тайтл: TMDB та AniList ---------- */
+
+function fromTmdb(card) {
+    return Boolean(card.id) && (!card.source || card.source === 'tmdb' || card.source === 'cub');
+}
+
+function tmdbJson(path, done) {
+    var url = Lampa.TMDB.api(path + (path.indexOf('?') < 0 ? '?' : '&') + 'api_key=' + Lampa.TMDB.key());
+
+    load(url, function (text) {
+        var data;
+        try { data = JSON.parse(text); } catch (e) {}
+        done(data || null);
+    }, function () { done(null); });
+}
+
+function isAnime(card) {
+    var genres = (card.genre_ids || []).concat((card.genres || []).map(function (g) { return g.id; }));
+    return card.original_language === 'ja' && genres.indexOf(16) >= 0;
+}
+
+// інші назви з TMDB
+function tmdbNames(card, done) {
+    if (!fromTmdb(card)) return done([]);
+
+    tmdbJson((card.original_name ? 'tv/' : 'movie/') + card.id + '/alternative_titles', function (data) {
+        done(((data && (data.results || data.titles)) || []).map(function (t) { return t.title; }));
+    });
+}
+
+// назви, оцінка та наступна серія з AniList (лише для аніме)
+function anilist(card, done) {
+    if (!isAnime(card)) return done(null);
+
+    var year = parseInt(card.first_air_date || card.release_date, 10);
+    var query = 'query ($search: String) { Page(perPage: 5) { media(search: $search, type: ANIME, sort: SEARCH_MATCH) {' +
+        ' title { romaji english native } synonyms averageScore startDate { year } nextAiringEpisode { episode airingAt } } } }';
+    var xhr = new XMLHttpRequest();
+
+    xhr.open('POST', 'https://graphql.anilist.co', true);
+    xhr.timeout = 15000;
+    xhr.setRequestHeader('Content-Type', 'application/json');
+    xhr.onload = function () {
+        var found;
+        try {
+            // щоб не сплутати з іншим аніме, рік початку має збігатися (плюс-мінус один)
+            found = JSON.parse(xhr.responseText).data.Page.media.filter(function (m) {
+                return !year || Math.abs((m.startDate.year || 0) - year) <= 1;
+            })[0];
+        } catch (e) {}
+        done(found || null);
+    };
+    xhr.onerror = xhr.ontimeout = function () { done(null); };
+    xhr.send(JSON.stringify({ query: query, variables: { search: card.original_name || card.original_title } }));
+}
+
+// чекаємо на обидва сервіси і збираємо все разом
+function details(card, done) {
+    var names = null, anime, waiting = 2;
+
+    function finish() {
+        if (--waiting) return;
+
+        var all = [card.title, card.name, card.original_title, card.original_name].concat(names);
+        if (anime) all = all.concat([anime.title.romaji, anime.title.english, anime.title.native], anime.synonyms);
+
+        var seen = {};
+        done(all.filter(function (n) {
+            var key = normalize(n);
+            if (!key || seen[key]) return false;
+            return (seen[key] = true);
+        }), anime);
+    }
+
+    tmdbNames(card, function (list) { names = list; finish(); });
+    anilist(card, function (found) { anime = found; finish(); });
+}
+
+function unique(list) {
+    return list.filter(function (value, i) { return list.indexOf(value) === i; });
+}
+
+// вікно зі списком; back = куди повернути керування після закриття
+function select(title, items, back, onSelect) {
+    Lampa.Select.show({
+        title: title,
+        items: items,
+        onSelect: function (item) {
+            Lampa.Controller.toggle(back);
+            onSelect(item);
+        },
+        onBack: function () {
+            Lampa.Controller.toggle(back);
+        }
+    });
+}
+
+/* ===================== 4. ЕКРАН ===================== */
+
+var RANGE = 50;     // скільки серій в одному діапазоні
+var SEEN = 85;      // з якого відсотка серія вважається переглянутою
+
+var EYE = '<svg class="mv__eye" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>';
+
+// без властивості gap: її не розуміють старі телевізори
+var STYLE = '<style id="family-media-style">' +
+    '.mv{padding:1.5em}' +
+    '.mv__head{position:relative;overflow:hidden;border-radius:1em;margin-bottom:1.2em;color:#fff}' +
+    '.mv__backdrop,.mv__shade{position:absolute;top:0;left:0;right:0;bottom:0}' +
+    '.mv__backdrop{background-size:cover;background-position:center 25%;opacity:.6}' +
+    '.mv__shade{background:linear-gradient(90deg,rgba(0,0,0,.85),rgba(0,0,0,.45) 60%,rgba(0,0,0,.1))}' +
+    '.mv__head:not(.mv__head--backdrop) .mv__shade{display:none}' +
+    '.mv__cover{position:relative;display:flex;align-items:flex-end;padding:1.2em}' +
+    '.mv__poster{width:8em;height:12em;margin-right:1.2em;flex-shrink:0;border-radius:.8em;object-fit:cover;background:linear-gradient(160deg,#2f6f6a,#1d2740)}' +
+    '.mv__title{font-size:2em;font-weight:700;line-height:1.15}' +
+    '.mv__info{opacity:.7;margin-top:.4em}' +
+    '.mv__about{margin-bottom:1.2em;line-height:1.5;opacity:.8}' +
+    '.mv__overview{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}' +
+    '.mv__tabs{display:flex;flex-wrap:wrap;margin-bottom:.5em}' +
+    '.mv__label{opacity:.6;align-self:center;margin:0 .8em .6em 0}' +
+    '.mv__tab{padding:.45em 1.1em;margin:0 .6em .6em 0;border-radius:2em;background:rgba(255,255,255,.08)}' +
+    '.mv__tab.active{background:rgba(255,255,255,.25);font-weight:700}' +
+    '.mv__row{display:flex;align-items:center;padding:.8em 1em;margin-bottom:.6em;border-radius:.9em;background:rgba(255,255,255,.07)}' +
+    '.mv__num{width:2.6em;height:2.6em;margin-right:1em;flex-shrink:0;display:flex;align-items:center;justify-content:center;border-radius:50%;background:rgba(255,255,255,.12);font-weight:700}' +
+    '.mv__thumb{position:relative;width:10em;height:5.6em;margin-right:1em;flex-shrink:0;overflow:hidden;border-radius:.6em;background:rgba(255,255,255,.1)}' +
+    '.mv__thumb img{width:100%;height:100%;object-fit:cover}' +
+    '.mv__thumb .mv__num{position:absolute;left:.35em;bottom:.35em;width:auto;min-width:1.9em;height:1.9em;padding:0 .4em;margin:0;border-radius:1em;background:rgba(0,0,0,.75);color:#fff;font-size:.9em}' +
+    '.mv__body{flex:1;min-width:0}' +
+    '.mv__name{font-size:1.15em;margin-bottom:.4em}' +
+    '.mv__meta{opacity:.6;font-size:.9em;margin-bottom:.4em}.mv__meta:empty{display:none}' +
+    '.mv__eye{display:none;width:1.1em;height:1.1em;margin-right:.4em;vertical-align:-.15em}' +
+    '.mv__row--seen .mv__eye{display:inline-block}' +
+    '.mv__row--seen .mv__text,.mv__row--seen .mv__thumb img{opacity:.5}' +
+    '.mv__row .time-line{display:block}.mv__row .time-line.hide{display:none}' +
+    '.mv__tab.focus,.mv__row.focus{background:#fff;color:#000}' +
+    '.mv__row.focus .mv__num{background:rgba(0,0,0,.1)}' +
+    '.mv__row.focus .mv__thumb .mv__num{background:rgba(0,0,0,.75)}' +
+    '.mv__empty{opacity:.7}' +
+    '@media screen and (max-width:480px){' +
+        '.mv{padding:1em}.mv__poster{width:6em;height:9em;margin-right:.9em}.mv__title{font-size:1.5em}' +
+        '.mv__thumb{width:7.2em;height:4.1em;margin-right:.8em}.mv__row{padding:.7em}' +
+    '}' +
+    '</style>';
+
+function Screen(object) {
+    var self = this;
+    var card = object.movie;
+    var name = card.title || card.name;
+    var uid = 'fm' + Date.now();        // щоб упізнати свої відео в плеєрі
+
+    var scroll = new Lampa.Scroll({ mask: true, over: true, step: 250 });
+    var html = $('<div></div>');
+    var body = $('<div class="mv"></div>');
+    var head = $('<div class="mv__head"><div class="mv__backdrop"></div><div class="mv__shade"></div><div class="mv__cover"><img class="mv__poster"><div><div class="mv__title"></div><div class="mv__info"></div></div></div></div>');
+    var about = $('<div></div>');
+    var seasonBar = $('<div></div>');
+    var sourceBar = $('<div></div>');
+    var voiceBar = $('<div></div>');
+    var rangeBar = $('<div></div>');
+    var rows = $('<div></div>');
+
+    var store = 'my_videos_choice_' + (card.original_name ? 'tv_' : 'movie_') + (card.id || normalize(name));
+    var chosen = {};        // вибрані сезон, джерело, озвучка, діапазон
+    var items = [];         // усі серії (або один фільм)
+    var series = false;
+    var visible = [];       // серії вибраного сезону з вибраною озвучкою
+    var shown = [];         // картки на екрані: { item, element }
+    var byHash = {};
+    var byKey = {};
+    var meta = {};          // дані сезонів із TMDB
+    var asked = {};
+    var last = null;        // останній активний елемент
+    var playing = '';       // остання серія, яку показував плеєр
+    var alive = true;
+
+    function withStills() {
+        return series && Boolean(card.original_name) && fromTmdb(card);
+    }
+
+    function key(item) {
+        return item.season + 'x' + item.episode;
+    }
+
+    // пульт, миша й дотик: запам'ятовуємо фокус і прокручуємо до елемента
+    function selectable(element, enter) {
+        element.on('hover:focus', function () {
+            last = element[0];
+            scroll.update(element, true);
+        });
+        element.on('hover:enter', function () {
+            last = element[0];
+            enter();
+        });
+        return element;
+    }
+
+    /* ----- шапка та опис ----- */
+
+    function paintHead() {
+        var year = String(card.release_date || card.first_air_date || '').slice(0, 4);
+        var poster = card.poster_path ? Lampa.TMDB.image('t/p/w300' + card.poster_path) : card.img;
+
+        head.find('.mv__title').text(name);
+        head.find('.mv__info').text([year, card.original_title || card.original_name].filter(Boolean).join(' · '));
+        if (poster) head.find('.mv__poster').attr('src', poster);
+
+        if (card.backdrop_path) {
+            head.addClass('mv__head--backdrop');
+            head.find('.mv__backdrop').css('background-image', 'url("' + Lampa.TMDB.image('t/p/w780' + card.backdrop_path) + '")');
+        }
+    }
+
+    // картка з бокового меню не має зображень: беремо їх із TMDB
+    function complete(done) {
+        if (!fromTmdb(card) || card.poster_path || card.backdrop_path || card.img) return done();
+
+        tmdbJson((card.original_name ? 'tv/' : 'movie/') + card.id + '?language=uk', function (data) {
+            if (!alive) return;
+            if (data) {
+                ['poster_path', 'backdrop_path', 'overview', 'release_date', 'first_air_date'].forEach(function (k) {
+                    if (data[k] && !card[k]) card[k] = data[k];
+                });
+                paintHead();
+            }
+            done();
         });
     }
 
-    // Lampa повідомляє, що картка відкрилась: додаємо свою кнопку
-    Lampa.Listener.follow('full', function (e) {
-        if (e.type !== 'complite') return;
+    function showAbout(names, anime) {
+        var lines = [];
 
-        var box = e.object.activity.render().find('.full-start-new__buttons');
-        if (box.find('.my-trailers').length) return;
+        if (anime && anime.averageScore) lines.push('Оцінка AniList: ' + anime.averageScore + ' зі 100');
+        if (anime && anime.nextAiringEpisode) {
+            lines.push('Серія ' + anime.nextAiringEpisode.episode + ' виходить ' +
+                new Date(anime.nextAiringEpisode.airingAt * 1000).toLocaleDateString('uk-UA'));
+        }
+        if (names.length > 1) lines.push('Інші назви: ' + names.slice(1, 9).join(' / '));
 
-        // список джерел Lampa: звідси кнопку можна закріпити довгим натисканням
-        var sources = e.object.activity.render().find('.buttons--container');
+        about.addClass('mv__about').empty();
+        lines.forEach(function (line) { about.append($('<div></div>').text(line)); });
+        if (card.overview) about.append($('<div class="mv__overview"></div>').text(card.overview));
+    }
 
-        var button = $('<div class="full-start__button selector my-videos" data-subtitle="Власний список films.json"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 4l13 8-13 8z"/></svg><span>Family Media</span></div>');
+    /* ----- картки серій ----- */
 
-        button.on('hover:enter', function () { open(e.data.movie); });
-        sources.prepend(button);
+    function episodeData(item) {
+        return (meta[item.season] || {})[item.episode];
+    }
 
-        var trailers = $('<div class="full-start__button selector my-trailers"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M10 9l5 3-5 3z" fill="currentColor"/></svg><span>Мої трейлери</span></div>');
+    function episodeName(item) {
+        var data = episodeData(item);
+        return item.title || (data && data.name) || '';
+    }
 
-        trailers.on('hover:enter', function () { openTrailers(e.data.movie); });
-        box.append(trailers);
+    function playTitle(item) {
+        if (!series) return name;
+
+        var title = episodeName(item);
+        return name + ' · Серія ' + item.episode + (title ? ' · ' + title : '');
+    }
+
+    // прикрашаємо картку на місці, щоб не втратити фокус
+    function decorate(info) {
+        var data = episodeData(info.item);
+        if (!data) return;
+
+        info.element.find('.mv__text').text(episodeName(info.item) || 'Серія ' + info.item.episode);
+        if (data.runtime) info.element.find('.mv__meta').text(data.runtime + ' хв');
+
+        var thumb = info.element.find('.mv__thumb');
+        if (data.still_path && thumb.length && !thumb.find('img').length) {
+            thumb.prepend($('<img>').attr('src', Lampa.TMDB.image('t/p/w300' + data.still_path)));
+        }
+    }
+
+    function loadSeason(season) {
+        if (!withStills() || asked[season]) return;
+        asked[season] = true;
+
+        tmdbJson('tv/' + card.id + '/season/' + season + '?language=uk', function (data) {
+            if (!alive) return;
+            if (!data || !data.episodes) {
+                asked[season] = false;     // спробуємо ще раз при наступному перемиканні
+                return;
+            }
+
+            meta[season] = {};
+            data.episodes.forEach(function (ep) { meta[season][ep.episode_number] = ep; });
+            shown.forEach(decorate);
+        });
+    }
+
+    function row(entry) {
+        var item = entry.item;
+        var time = timeline(card, item.season, item.episode);
+        var element = $('<div class="mv__row selector"></div>');
+        var number = $('<div class="mv__num"></div>').text(item.episode || '▶');
+        var info = $('<div class="mv__body"><div class="mv__name">' + EYE + '<span class="mv__text"></span></div><div class="mv__meta"></div></div>');
+
+        element.append(withStills() ? $('<div class="mv__thumb"></div>').append(number) : number);
+        element.append(info);
+        info.find('.mv__text').text(series ? item.title || 'Серія ' + item.episode : 'Дивитись');
+        // смужка прогресу від самої Lampa: спільна для всіх джерел та озвучок
+        info.append(Lampa.Timeline.render(time));
+        element.toggleClass('mv__row--seen', time.percent >= SEEN);
+
+        selectable(element, function () { watch(item); });
+
+        byHash[time.hash] = element;
+        byKey[key(item)] = element;
+        shown.push({ item: item, element: element });
+        rows.append(element);
+        decorate(shown[shown.length - 1]);
+    }
+
+    /* ----- вкладки ----- */
+
+    // ряд вкладок; показуємо лише коли є з чого вибирати
+    function bar(holder, label, field, values, text) {
+        holder.empty();
+        if (values.indexOf(chosen[field]) < 0) chosen[field] = values[0];
+        if (values.length < 2) return null;
+
+        var line = $('<div class="mv__tabs"></div>').append($('<div class="mv__label"></div>').text(label));
+
+        values.forEach(function (value) {
+            var tab = $('<div class="mv__tab selector"></div>').text(text ? text(value) : value).attr('data-tab', field);
+
+            if (value === chosen[field]) {
+                tab.addClass('active');
+                // після перемальовування фокус лишається на вибраній вкладці
+                if (last && last.getAttribute && last.getAttribute('data-tab') === field) last = tab[0];
+            }
+
+            line.append(selectable(tab, function () {
+                chosen[field] = value;
+                if (field !== 'range') chosen.range = 0;
+                Lampa.Storage.set(store, chosen);       // пам'ятаємо вибір для цього тайтлу
+                draw();
+                self.start();
+            }));
+        });
+        holder.append(line);
+        return line;
+    }
+
+    function draw() {
+        bar(seasonBar, 'Сезон', 'season', unique(items.map(function (i) { return i.season; })));
+
+        var current = items.filter(function (i) { return i.season === chosen.season; });
+        var all = [].concat.apply([], current.map(function (i) { return i.variants; }));
+
+        bar(sourceBar, 'Джерело', 'source', unique(all.map(function (v) { return v.source; })));
+        bar(voiceBar, 'Озвучка', 'voice', unique(all.filter(function (v) {
+            return v.source === chosen.source;
+        }).map(function (v) { return v.voice; })));
+
+        visible = [];
+        current.forEach(function (item) {
+            var variant = item.variants.filter(function (v) {
+                return v.source === chosen.source && v.voice === chosen.voice;
+            })[0];
+            if (variant) visible.push({ item: item, variant: variant });
+        });
+
+        var pages = [];
+        for (var i = 0; i < Math.ceil(visible.length / RANGE); i++) pages.push(i);
+
+        var line = bar(rangeBar, 'Серії', 'range', pages, function (page) {
+            var end = Math.min((page + 1) * RANGE, visible.length) - 1;
+            return visible[page * RANGE].item.episode + '–' + visible[end].item.episode;
+        });
+
+        if (line) {
+            var button = $('<div class="mv__tab selector" data-tab="jump">Серія №</div>');
+            line.append(selectable(button, askNumber));
+        }
+
+        rows.empty();
+        shown = [];
+        byHash = {};
+        byKey = {};
+
+        var page = chosen.range || 0;
+        visible.slice(page * RANGE, (page + 1) * RANGE).forEach(row);
+        if (series) loadSeason(chosen.season);
+    }
+
+    function indexOfKey(wanted) {
+        for (var i = 0; i < visible.length; i++) {
+            if (key(visible[i].item) === wanted) return i;
+        }
+        return -1;
+    }
+
+    // відкриває потрібний діапазон і ставить фокус на серію
+    function focusEpisode(wanted) {
+        var index = indexOfKey(wanted);
+        if (index < 0) return false;
+
+        var page = Math.floor(index / RANGE);
+        if (page !== chosen.range) {
+            chosen.range = page;
+            draw();
+        }
+        last = byKey[wanted][0];
+        return true;
+    }
+
+    function askNumber() {
+        Lampa.Input.edit({ title: 'Номер серії', value: '', free: true, nosave: true, nomic: true, layout: 'nums', confirmOnly: true }, function (value) {
+            var number = parseInt(value, 10);
+
+            if (!alive) return;
+            if (number && !focusEpisode(chosen.season + 'x' + number)) Lampa.Noty.show('Серії ' + number + ' тут немає');
+            // Lampa після поля вводу повертає керування в налаштування, тому забираємо назад
+            self.start();
+        });
+    }
+
+    // серія, на якій зупинились: остання за часом, а якщо додивлена, то наступна
+    function resume() {
+        var best = -1, newest = 0, percent = 0;
+
+        visible.forEach(function (entry, i) {
+            var time = timeline(card, entry.item.season, entry.item.episode);
+
+            if (time.percent > 0 && (time.updated || 0) >= newest) {
+                best = i;
+                newest = time.updated || 0;
+                percent = time.percent;
+            }
+        });
+
+        if (best >= 0 && percent >= SEEN && best + 1 < visible.length) best++;
+        return best;
+    }
+
+    function fill(entry) {
+        series = entry.series;
+        items = entry.items;
+
+        var saved = readJson(store, {});
+        chosen = { season: saved.season, source: saved.source, voice: saved.voice, range: 0 };
+        draw();
+
+        if (series) {
+            var index = resume();
+            if (index >= 0) focusEpisode(key(visible[index].item));
+        }
+    }
+
+    /* ----- відтворення ----- */
+
+    function watch(item) {
+        var index = indexOfKey(key(item));
+        if (index < 0) return;
+
+        var season = visible.slice();       // весь сезон, а не лише діапазон на екрані
+
+        DataSource.resolveStream(season[index].variant, function (stream, error) {
+            if (!alive) return;
+            if (!stream) return Lampa.Noty.show(error || 'Не вдалося отримати посилання');
+
+            qualities(stream.url, function (list) {
+                if (!alive) return;
+                if (!list.length) return launch(season, index, stream.url, 0);
+
+                var options = [
+                    { title: 'Авто', url: stream.url, height: 0 },
+                    { title: 'Найкраща', url: list[list.length - 1].url, height: 'max' }
+                ].concat(list);
+
+                select('Якість', options, 'content', function (quality) {
+                    launch(season, index, quality.url, quality.height);
+                });
+            });
+        });
+    }
+
+    function launch(season, index, url, height) {
+        var playlist = season.map(function (entry, i) {
+            var item = entry.item;
+            var video = { title: playTitle(item), timeline: timeline(card, item.season, item.episode), family: uid };
+
+            if (series) {
+                video.season = item.season;
+                video.episode = item.episode;
+            }
+            video.url = i === index ? url : playlistUrl(video, entry.variant, height);
+            return video;
+        });
+
+        // копія, щоб плейлист не посилався сам на себе
+        var first = {};
+        Object.keys(playlist[index]).forEach(function (k) { first[k] = playlist[index][k]; });
+        if (playlist.length > 1) first.playlist = playlist;
+
+        Lampa.Storage.set(store, chosen);
+        if (card.id && (card.poster_path || card.backdrop_path || card.img)) Lampa.Favorite.add('history', card, 100);
+
+        Lampa.Player.play(first);
+        Lampa.Player.playlist(playlist);
+    }
+
+    /* ----- події Lampa ----- */
+
+    function onTimeline(e) {
+        var element = byHash[e.data.hash];
+        if (element) element.toggleClass('mv__row--seen', e.data.road.percent >= SEEN);
+    }
+
+    function onStart(data) {
+        if (data && data.family === uid && series) playing = data.season + 'x' + data.episode;
+    }
+
+    // після плеєра фокус стає на останню серію, навіть якщо плейлист пішов далі
+    function onClose() {
+        setTimeout(function () {
+            if (!alive || !playing || Lampa.Player.opened()) return;
+
+            var found = focusEpisode(playing);
+            playing = '';
+            if (found && Lampa.Controller.enabled().name === 'content') self.start();
+        }, 300);
+    }
+
+    /* ----- життєвий цикл екрана ----- */
+
+    function ready(message) {
+        if (!alive) return;
+        if (message) rows.append($('<div class="mv__empty"></div>').text(message));
+        self.activity.loader(false);
+        self.activity.toggle();
+    }
+
+    this.create = function () {
+        if (!$('#family-media-style').length) $('head').append(STYLE);
+
+        paintHead();
+        body.append(head).append(about).append(seasonBar).append(sourceBar).append(voiceBar).append(rangeBar).append(rows);
+        scroll.minus();
+        scroll.append(body);
+        html.append(scroll.render());
+        this.activity.loader(true);
+
+        Lampa.Timeline.listener.follow('update', onTimeline);
+        Lampa.Player.listener.follow('start', onStart);
+        Lampa.Player.listener.follow('destroy', onClose);
+
+        complete(function () {
+            var names = null, waiting = false;
+
+            // спершу шукаємо за назвами з картки, щоб не чекати на TMDB та AniList
+            function lookup(known, final) {
+                DataSource.getEntry(card, known, function (entry, error) {
+                    if (!alive) return;
+                    if (entry) {
+                        fill(entry);
+                        return ready(entry.items.length ? '' : 'У записі немає жодного посилання');
+                    }
+                    if (error || final) return ready(error || 'Цього тайтлу поки немає у films.json');
+                    if (names) lookup(names, true);
+                    else waiting = true;
+                });
+            }
+
+            details(card, function (list, anime) {
+                if (!alive) return;
+                names = list;
+                showAbout(list, anime);
+                if (waiting) lookup(names, true);
+            });
+            lookup([], false);
+        });
+    };
+
+    this.start = function () {
+        function move(direction, otherwise) {
+            return function () {
+                if (Navigator.canmove(direction)) Navigator.move(direction);
+                else if (otherwise) Lampa.Controller.toggle(otherwise);
+            };
+        }
+
+        Lampa.Controller.add('content', {
+            toggle: function () {
+                var root = scroll.render();
+
+                // елемент могли перемалювати, тоді фокус візьме перший доступний
+                if (last && !$.contains(root[0], last)) last = null;
+                Lampa.Controller.collectionSet(root);
+                Lampa.Controller.collectionFocus(last || false, root);
+            },
+            left: move('left', 'menu'),
+            right: move('right'),
+            up: move('up', 'head'),
+            down: move('down'),
+            back: function () { Lampa.Activity.backward(); }
+        });
+        Lampa.Controller.toggle('content');
+    };
+
+    this.render = function () { return html; };
+    this.pause = function () {};
+    this.stop = function () {};
+    this.destroy = function () {
+        alive = false;
+        Lampa.Timeline.listener.remove('update', onTimeline);
+        Lampa.Player.listener.remove('start', onStart);
+        Lampa.Player.listener.remove('destroy', onClose);
+        scroll.destroy();
+        html.remove();
+    };
+}
+
+/* ===================== 5. КНОПКИ, МЕНЮ, ТРЕЙЛЕРИ ===================== */
+
+function open(card) {
+    Lampa.Activity.push({ url: '', title: 'Family Media', component: 'my_videos', movie: card, page: 1 });
+}
+
+// увесь список: відкривається з бокового меню
+function openList() {
+    var back = Lampa.Controller.enabled().name;
+
+    DataSource.list(function (list, error) {
+        if (!list) return Lampa.Noty.show(error);
+
+        var items = list.map(function (entry) {
+            return { title: entry.title || 'Без назви', subtitle: entry.type === 'tv' ? 'Серіал' : 'Фільм', entry: entry };
+        });
+
+        select('Family Media', items, back, function (item) {
+            var entry = item.entry;
+            var card = { id: entry.tmdb || 0, title: entry.title };
+
+            // Lampa відрізняє серіал від фільму за полем original_name
+            if (entry.type === 'tv') card.name = card.original_name = entry.original || entry.title;
+            else card.original_title = entry.original || entry.title;
+
+            open(card);
+        });
     });
+}
+
+function register() {
+    var icon = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 4l13 8-13 8z"/></svg>';
+
+    Lampa.SettingsApi.addParam({
+        component: 'my_sync',
+        param: { name: 'family_list_url', type: 'input', values: '', default: '' },
+        field: { name: 'Адреса films.json (порожньо: поруч із плагіном)' }
+    });
+    Lampa.Component.add('my_videos', Screen);
+    Lampa.Menu.addButton(icon, 'Family Media', openList);
+    Lampa.Noty.show('Family Media ' + VERSION + ' завантажено');
+}
+
+/* ---------- трейлери: офіційний список відео з TMDB, відтворення з YouTube ---------- */
+
+var LANGS = { uk: 'Українською', en: 'Англійською', ja: 'Японською', ko: 'Корейською' };
+var KINDS = { Trailer: 'Трейлер', Teaser: 'Тизер' };
+
+function openTrailers(card) {
+    var back = Lampa.Controller.enabled().name;
+    var type = card.original_name ? 'tv' : 'movie';
+    var languages = ['uk', 'en', card.original_language].filter(Boolean).join(',');
+    var url = Lampa.TMDB.api(type + '/' + card.id + '/videos?api_key=' + Lampa.TMDB.key() +
+        '&language=uk&include_video_language=' + languages);
+
+    load(url, function (text) {
+        var list;
+
+        try { list = JSON.parse(text).results || []; }
+        catch (e) { return Lampa.Noty.show('Не вдалося прочитати список трейлерів'); }
+
+        // спочатку українські, далі трейлери перед тизерами, новіші вище
+        function rank(v) {
+            return (v.iso_639_1 === 'uk' ? 0 : 2) + (v.type === 'Trailer' ? 0 : 1);
+        }
+
+        var items = list.filter(function (v) {
+            return v.site === 'YouTube' && KINDS[v.type] && v.key;
+        }).sort(function (a, b) {
+            return rank(a) - rank(b) || String(b.published_at || '').localeCompare(String(a.published_at || ''));
+        }).map(function (v) {
+            return {
+                title: v.name || KINDS[v.type],
+                subtitle: KINDS[v.type] + ' · ' + (LANGS[v.iso_639_1] || v.iso_639_1),
+                url: 'https://www.youtube.com/watch?v=' + v.key
+            };
+        });
+
+        if (!items.length) return Lampa.Noty.show('Для цього тайтлу трейлерів у TMDB немає');
+
+        select('Трейлери', items, back, function (item) {
+            var video = { title: item.title, url: item.url };
+
+            Lampa.Player.play(video);
+            Lampa.Player.playlist([video]);
+        });
+    }, function () {
+        Lampa.Noty.show('Не вдалося отримати трейлери, перевірте інтернет');
+    });
+}
+
+// Lampa повідомляє, що картка відкрилась: додаємо свою кнопку
+Lampa.Listener.follow('full', function (e) {
+    if (e.type !== 'complite') return;
+
+    var box = e.object.activity.render().find('.full-start-new__buttons');
+    if (box.find('.my-trailers').length) return;
+
+    // список джерел Lampa: звідси кнопку можна закріпити довгим натисканням
+    var sources = e.object.activity.render().find('.buttons--container');
+
+    var button = $('<div class="full-start__button selector my-videos" data-subtitle="Власний список films.json"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 4l13 8-13 8z"/></svg><span>Family Media</span></div>');
+
+    button.on('hover:enter', function () { open(e.data.movie); });
+    sources.prepend(button);
+
+    var trailers = $('<div class="full-start__button selector my-trailers"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M10 9l5 3-5 3z" fill="currentColor"/></svg><span>Мої трейлери</span></div>');
+
+    trailers.on('hover:enter', function () { openTrailers(e.data.movie); });
+    box.append(trailers);
+});
+
+if (window.appready) register();
+else Lampa.Listener.follow('app', function (e) { if (e.type === 'ready') register(); });
 })();
