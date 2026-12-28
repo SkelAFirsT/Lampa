@@ -1,12 +1,12 @@
 /*
- * Family Media для Lampa. Версія 1.1
+ * Family Media для Lampa. Версія 1.2
  *
  * Самодостатній сімейний медіа-плагін: показує лише відео з вашого списку films.json.
  *
  * Будова файлу:
  *   0. Спільні помічники
  *   1. Синхронізація таймкодів та історії (необов'язкова, потрібен свій сервер)
- *   2. Джерело даних DataSource (films.json)
+ *   2. Джерела даних: модель варіанту, DataSource, статистика надійності
  *   3. Відео: якість, плейлист, інформація про тайтл
  *   4. Екран
  *   5. Кнопки, меню, трейлери
@@ -18,7 +18,7 @@ if (window.family_media_started) return;
 window.family_media_started = true;
 
 /* ===================== 0. СПІЛЬНІ ПОМІЧНИКИ ===================== */
-var VERSION = '1.1';
+var VERSION = '1.2';
 
 // адреса самого файлу: визначається лише під час завантаження
 var SCRIPT = document.currentScript ? document.currentScript.src : '';
@@ -332,22 +332,99 @@ function normalize(text) {
     return String(text || '').toLowerCase().replace(/[’'ʼ`]/g, '').replace(/[\s.,:;!?()\[\]"«»_-]+/g, ' ').trim();
 }
 
+/* ---------- єдина модель варіанту ---------- */
+
+// якості з набору { "720p": адреса, "4K": адреса }, від найменшої до найбільшої
+function fromMap(map) {
+    return Object.keys(map || {}).filter(function (name) {
+        return map[name];
+    }).map(function (name) {
+        var height = /4k/i.test(name) ? 2160 : /2k/i.test(name) ? 1440 : parseInt(name, 10) || 0;
+        return { title: name, height: height, url: map[name] };
+    }).sort(function (a, b) {
+        return a.height - b.height;
+    });
+}
+
+// усе, що віддає будь-який постачальник, зводиться до одного вигляду
+function toVariant(raw, season, episode) {
+    if (!raw) return null;
+
+    var list = fromMap(raw.qualityMap);
+    var url = raw.url || (list.length ? list[list.length - 1].url : '');
+    var label = raw.sourceLabel || raw.source || 'Основне';
+
+    if (!url) return null;
+
+    return {
+        sourceId: raw.sourceId || label,
+        sourceLabel: label,
+        voice: raw.voice || 'Без назви',
+        season: season,
+        episode: episode,
+        quality: raw.quality || '',
+        qualityMap: raw.qualityMap || null,
+        subtitles: (Array.isArray(raw.subtitles) ? raw.subtitles : []).filter(function (sub) { return sub && sub.url; }),
+        url: url,
+        priority: Number(raw.priority) || 0
+    };
+}
+
+// записи кількох постачальників складаються в один: серія до серії, варіанти разом
+function merge(results) {
+    var series = false, byKey = {}, items = [];
+
+    results.forEach(function (result) {
+        series = series || result.entry.series;
+
+        result.entry.items.forEach(function (raw) {
+            var key = raw.season + 'x' + raw.episode;
+            var item = byKey[key];
+
+            if (!item) {
+                item = byKey[key] = { season: raw.season, episode: raw.episode, title: '', variants: [] };
+                items.push(item);
+            }
+            item.title = item.title || raw.title || '';
+
+            raw.variants.forEach(function (one) {
+                var variant = toVariant(one, item.season, item.episode);
+                if (!variant) return;
+
+                var double = item.variants.some(function (other) {
+                    return other.sourceId === variant.sourceId && other.voice === variant.voice && other.url === variant.url;
+                });
+                if (double) return;
+
+                variant.provider = result.provider;
+                item.variants.push(variant);
+            });
+        });
+    });
+
+    return {
+        series: series,
+        items: items.filter(function (item) {
+            return item.variants.length;
+        }).sort(function (a, b) {
+            return a.season - b.season || a.episode - b.episode;
+        })
+    };
+}
+
+/* ---------- постачальники ---------- */
+
 /*
- * Увесь інтерфейс отримує дані лише через цей об'єкт. Щоб змінити джерело,
- * перепишіть його методи, не чіпаючи екран.
+ * Постачальник має вигляд:
+ *   instant                               true, якщо resolve відповідає одразу, без мережі
+ *   getEntry(card, knownNames, callback)  callback(entry, помилка); немає тайтлу: callback(null)
+ *   resolve(variant, callback)            callback({ url, qualityMap, subtitles }, помилка)
  *
- *   list(callback)                        callback(записи, помилка)   для меню
- *   getEntry(card, knownNames, callback)  callback(entry, помилка)    для картки
- *   resolveStream(variant, callback)      callback(stream, помилка)   перед відтворенням
- *
- *   entry   = { series: true|false, items: [{ season, episode, title, variants: [...] }] }
- *   variant = { source: 'Джерело', voice: 'Озвучка', url: '...' }
- *   stream  = { url: '...' }
- *
- * Якщо тайтлу немає, getEntry повертає callback(null) без тексту помилки.
+ *   entry = { series: true|false, items: [{ season, episode, title, variants: [сирі варіанти] }] }
  */
-var DataSource = {
-    // true: resolveStream відповідає одразу, без запитів у мережу
+
+// ваш список films.json
+var filmsProvider = {
     instant: true,
 
     // своя адреса з налаштувань, інакше films.json поруч із плагіном
@@ -401,34 +478,151 @@ var DataSource = {
         });
     },
 
-    // зводимо запис із films.json до вигляду, який розуміє екран
+    // запис із films.json: фільм або серія з одним посиланням чи списком variants
     prepare: function (entry) {
         var series = Array.isArray(entry.episodes);
 
-        var items = (series ? entry.episodes : [entry]).map(function (ep, index) {
-            var list = ep.variants || [{ source: ep.source, voice: ep.voice, url: ep.url }];
+        return {
+            series: series,
+            items: (series ? entry.episodes : [entry]).map(function (ep, index) {
+                return {
+                    season: series ? Number(ep.season) || 1 : 0,
+                    episode: series ? Number(ep.episode) || index + 1 : 0,
+                    title: series ? ep.title || '' : '',
+                    variants: ep.variants || [ep]
+                };
+            })
+        };
+    },
 
-            return {
-                season: series ? Number(ep.season) || 1 : 0,
-                episode: series ? Number(ep.episode) || index + 1 : 0,
-                title: series ? ep.title || '' : '',
-                variants: list.filter(function (v) { return v && v.url; }).map(function (v) {
-                    return { source: v.source || 'Основне', voice: v.voice || 'Без назви', url: v.url };
-                })
-            };
-        }).filter(function (item) {
-            return item.variants.length;
-        }).sort(function (a, b) {
-            return a.season - b.season || a.episode - b.episode;
+    resolve: function (variant, callback) {
+        callback({ url: variant.url, qualityMap: variant.qualityMap, subtitles: variant.subtitles });
+    }
+};
+
+/*
+ * Увесь інтерфейс отримує дані лише через цей об'єкт. Щоб додати своє джерело,
+ * допишіть постачальника в providers, не чіпаючи екран.
+ *
+ *   list(callback)                        записи для пункту меню
+ *   getEntry(card, knownNames, callback)  серії та варіанти від усіх постачальників
+ *   resolveStream(variant, callback)      посилання перед відтворенням
+ */
+var DataSource = {
+    providers: [filmsProvider],
+
+    isInstant: function () {
+        return this.providers.every(function (provider) { return provider.instant; });
+    },
+
+    list: function (callback) {
+        filmsProvider.list(callback);
+    },
+
+    getEntry: function (card, knownNames, callback) {
+        var results = [], errors = [], left = this.providers.length, done = false;
+        var timer = setTimeout(finish, 15000);      // мовчазний постачальник не тримає екран
+
+        function finish() {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+
+            var found = results.filter(Boolean);
+            callback(found.length ? merge(found) : null, found.length ? undefined : errors[0]);
+        }
+
+        this.providers.forEach(function (provider, index) {
+            var answered = false;
+
+            function answer(entry, error) {
+                if (answered) return;
+                answered = true;
+
+                if (entry) results[index] = { provider: index, entry: entry };
+                if (error) errors.push(error);
+                if (--left === 0) finish();
+            }
+
+            try { provider.getEntry(card, knownNames, answer); }
+            catch (e) {
+                if (answered) throw e;
+                answer(null, 'Помилка джерела');
+            }
         });
-
-        return { series: series, items: items };
     },
 
     resolveStream: function (variant, callback) {
-        callback({ url: variant.url });
+        (this.providers[variant.provider] || this.providers[0]).resolve(variant, callback);
     }
 };
+
+/* ---------- надійність джерел: лише на цьому пристрої, нікуди не надсилається ---------- */
+
+var STATS = 'family_source_stats';  // { sourceId: { ok, fail, avgMs } }
+var ANY = '*';                      // «Всі джерела»
+var broken = {};                    // посилання, що не запустились; діє до перезапуску Lampa
+
+function isBroken(variant) {
+    return broken[variant.url] === true;
+}
+
+function noteSource(variant, ok, ms) {
+    var all = readJson(STATS, {});
+    var stat = all[variant.sourceId] || { ok: 0, fail: 0, avgMs: 0 };
+
+    if (ok) {
+        stat.avgMs = Math.round((stat.avgMs * stat.ok + ms) / (stat.ok + 1));
+        stat.ok++;
+    }
+    else {
+        stat.fail++;
+        broken[variant.url] = true;
+    }
+
+    // давні спостереження з часом важать менше
+    if (stat.ok + stat.fail > 50) {
+        stat.ok = Math.round(stat.ok / 2);
+        stat.fail = Math.round(stat.fail / 2);
+    }
+
+    all[variant.sourceId] = stat;
+    Lampa.Storage.set(STATS, all);
+}
+
+// найкращі першими: без збою в цьому сеансі, далі priority, надійність і швидкість
+function rank(list) {
+    var all = readJson(STATS, {});
+
+    function reliability(variant) {
+        var stat = all[variant.sourceId] || { ok: 0, fail: 0 };
+        return Math.round((stat.ok + 1) / (stat.ok + stat.fail + 2) * 10);
+    }
+
+    function seconds(variant) {
+        var stat = all[variant.sourceId];
+        return stat && stat.ok ? Math.round(stat.avgMs / 1000) : 2;
+    }
+
+    return list.map(function (variant, index) {
+        return { variant: variant, index: index };
+    }).sort(function (a, b) {
+        return isBroken(a.variant) - isBroken(b.variant) ||
+            b.variant.priority - a.variant.priority ||
+            reliability(b.variant) - reliability(a.variant) ||
+            seconds(a.variant) - seconds(b.variant) ||
+            a.index - b.index;
+    }).map(function (one) {
+        return one.variant;
+    });
+}
+
+// найкращий варіант для вибраних джерела та озвучки
+function pick(list, source, voice) {
+    return rank(list.filter(function (variant) {
+        return variant.voice === voice && (source === ANY || variant.sourceId === source);
+    }))[0];
+}
 
 /* ===================== 3. ВІДЕО ===================== */
 
@@ -464,7 +658,11 @@ function variants(text, base) {
     });
 }
 
-function qualities(url, done) {
+// якщо постачальник сам дав qualityMap, HLS-плейлист розбирати не треба
+function qualities(url, done, map) {
+    var ready = fromMap(map);
+
+    if (ready.length) return done(ready.length > 1 ? ready : []);
     if (!/\.m3u8(\?|#|$)/i.test(url)) return done([]);
     load(url, function (text) { done(variants(text, url)); }, function () { done([]); });
 }
@@ -504,7 +702,7 @@ function resolve(variant, done) {
         clearTimeout(timer);
 
         var url = cleanUrl(stream && stream.url);
-        done(url, url ? '' : error || 'Посилання порожнє або зіпсоване');
+        done(url, url ? '' : error || 'Посилання порожнє або зіпсоване', stream || {});
     }
 
     try { DataSource.resolveStream(variant, finish); }
@@ -530,7 +728,7 @@ function resolveAll(list, done) {
     function keep(index, url) {
         urls[index] = url;
         if (--left === 0) end();
-        else if (!DataSource.instant) setTimeout(step, 0);
+        else if (!DataSource.isInstant()) setTimeout(step, 0);
     }
 
     function step() {
@@ -540,7 +738,7 @@ function resolveAll(list, done) {
         resolve(list[index].variant, function (url) { keep(index, url); });
     }
 
-    if (DataSource.instant) {
+    if (DataSource.isInstant()) {
         while (next < list.length) step();
     }
     else {
@@ -556,10 +754,12 @@ function distinct(url, index, taken) {
     return url;
 }
 
-// серія, до якої плеєр дійде пізніше: Lampa викличе цю функцію перед перемиканням
-function lazyUrl(video, variant, height, mark, wanted) {
+// адреса серії, до якої плеєр дійде пізніше: Lampa викличе цю функцію перед перемиканням
+function playlistUrl(record, height, wanted) {
     function open(call) {
-        resolve(variant, function (url, error) {
+        var video = record.video;
+
+        resolve(record.variant, function (url, error, stream) {
             function go(address) {
                 if (!wanted()) return;      // плеєр тим часом закрили
                 video.url = address;
@@ -571,11 +771,12 @@ function lazyUrl(video, variant, height, mark, wanted) {
             if (!url) {
                 Lampa.Noty.show(video.title + ': ' + error);
                 // порожнє відео, щоб черга лишилась цілою і можна було перемкнути далі
-                return go(mark('about:blank#broken'));
+                return go(record.mark('about:blank#broken'));
             }
-            if (!height) return go(mark(url));
+            if (stream.subtitles && stream.subtitles.length) video.subtitles = stream.subtitles;
+            if (!height) return go(record.mark(url));
 
-            qualities(url, function (list) { go(mark(pickQuality(list, height, url))); });
+            qualities(url, function (list) { go(record.mark(pickQuality(list, height, url))); }, stream.qualityMap);
         });
     }
     return open;
@@ -682,6 +883,7 @@ function select(title, items, back, onSelect) {
 
 var RANGE = 50;     // скільки серій в одному діапазоні
 var SEEN = 85;      // з якого відсотка серія вважається переглянутою
+var SWITCH_TIMEOUT = 6000;      // скільки чекати на новий потік, перш ніж повернути попередній
 
 var EYE = '<svg class="mv__eye" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>';
 
@@ -759,6 +961,10 @@ function Screen(object) {
     var focusTimer = 0;
     var request = 0;        // номер останньої дії користувача
     var launches = 0;
+    var session = null;     // черга, яку зараз грає плеєр
+    var swap = null;        // перемикання озвучки, що триває
+    var starting = null;    // відео, старт якого ще не підтверджено (для статистики)
+    var redraw = false;     // озвучку змінили в плеєрі, вкладки треба оновити
     var alive = true;
 
     function withStills() {
@@ -939,16 +1145,23 @@ function Screen(object) {
         var current = items.filter(function (i) { return i.season === chosen.season; });
         var all = [].concat.apply([], current.map(function (i) { return i.variants; }));
 
-        bar(sourceBar, 'Джерело', 'source', unique(all.map(function (v) { return v.source; })));
+        // «Всі джерела» стоїть останнім, щоб без вибору все працювало як раніше
+        var labels = {};
+        all.forEach(function (v) { labels[v.sourceId] = v.sourceLabel; });
+
+        var sources = unique(all.map(function (v) { return v.sourceId; }));
+        if (sources.length > 1) sources.push(ANY);
+
+        bar(sourceBar, 'Джерело', 'source', sources, function (id) {
+            return id === ANY ? 'Всі джерела' : labels[id];
+        });
         bar(voiceBar, 'Озвучка', 'voice', unique(all.filter(function (v) {
-            return v.source === chosen.source;
+            return chosen.source === ANY || v.sourceId === chosen.source;
         }).map(function (v) { return v.voice; })));
 
         visible = [];
         current.forEach(function (item) {
-            var variant = item.variants.filter(function (v) {
-                return v.source === chosen.source && v.voice === chosen.voice;
-            })[0];
+            var variant = pick(item.variants, chosen.source, chosen.voice);
             if (variant) visible.push({ item: item, variant: variant });
         });
 
@@ -1058,11 +1271,14 @@ function Screen(object) {
         var index = indexOfKey(key(item));
         if (index < 0) return;
 
-        var queue = visible.slice();        // весь сезон, а не лише діапазон на екрані
+        // весь сезон, а не лише діапазон на екрані; варіанти обираємо заново з урахуванням збоїв
+        var queue = visible.map(function (entry) {
+            return { item: entry.item, variant: pick(entry.item.variants, chosen.source, chosen.voice) };
+        });
         var current = queue[index];
         var stale = ticket();
 
-        resolve(current.variant, function (url, error) {
+        resolve(current.variant, function (url, error, stream) {
             if (stale()) return;
             if (!url) return Lampa.Noty.show(playTitle(current.item) + ': ' + error);
 
@@ -1078,7 +1294,7 @@ function Screen(object) {
                 select('Якість', options, 'content', function (quality) {
                     enqueue(queue, current, quality.url, quality.height);
                 });
-            });
+            }, stream.qualityMap);
         });
     }
 
@@ -1087,7 +1303,7 @@ function Screen(object) {
         var external = Lampa.Storage.field('player') !== 'inner';
 
         // повільне джерело і вбудований плеєр: кожне посилання запитаємо, коли дійде черга
-        if (!DataSource.instant && !external) return launch(queue, current, url, height, null, external);
+        if (!DataSource.isInstant() && !external) return launch(queue, current, url, height, null, external);
 
         var stale = ticket();
         resolveAll(queue, function (urls) {
@@ -1098,7 +1314,7 @@ function Screen(object) {
     function launch(queue, current, url, height, urls, external) {
         var run = uid + '.' + (++launches);
         var taken = Object.create(null);
-        var playlist = [], first = {}, skipped = 0;
+        var records = [], playlist = [], first = {}, skipped = 0;
 
         function wanted() {
             if (!Lampa.Player.opened()) return false;
@@ -1107,6 +1323,8 @@ function Screen(object) {
             return !now || now.familyRun === run;
         }
 
+        session = { run: run, records: records, height: height, external: external, wanted: wanted };
+        swap = null;
         queued = {};
         outside = false;
 
@@ -1117,12 +1335,14 @@ function Screen(object) {
             // зіпсоване посилання не потрапляє в чергу й не заважає іншим серіям
             if (entry !== current && urls && !ready) return skipped++;
 
-            var video = { title: playTitle(item), timeline: timeline(card, item.season, item.episode), family: uid, familyRun: run };
-            var position = playlist.length;
+            // таймкод залежить лише від тайтлу, сезону та серії, тому озвучку можна міняти
+            var video = { title: playTitle(item), timeline: timeline(card, item.season, item.episode), family: uid, familyRun: run, familyIndex: records.length };
+            var record = { item: item, video: video, variant: entry.variant };
+            var position = records.length;
 
-            function mark(address) {
+            record.mark = function (address) {
                 return distinct(address, position, taken);
-            }
+            };
 
             if (series) {
                 video.season = item.season;
@@ -1130,10 +1350,14 @@ function Screen(object) {
                 queued[video.timeline.hash] = key(item);
             }
 
-            if (entry === current) video.url = mark(url);
-            else if (urls && (external || !height)) video.url = mark(ready);
-            else video.url = lazyUrl(video, entry.variant, height, mark, wanted);
+            if (entry === current) {
+                video.url = record.mark(url);
+                if (entry.variant.subtitles.length) video.subtitles = entry.variant.subtitles;
+            }
+            else setAddress(record, ready);
 
+            voiceMenu(record);
+            records.push(record);
             playlist.push(video);
 
             // копія, щоб плейлист не посилався сам на себе
@@ -1148,6 +1372,186 @@ function Screen(object) {
 
         Lampa.Player.play(first);
         Lampa.Player.playlist(playlist);
+    }
+
+    // адреса серії в черзі: готова, якщо її вже знаємо, інакше ліниво
+    function setAddress(record, ready) {
+        var video = record.video;
+
+        if (record.variant.subtitles.length) video.subtitles = record.variant.subtitles;
+        else delete video.subtitles;
+
+        if (ready && (session.external || !session.height)) video.url = record.mark(ready);
+        else video.url = playlistUrl(record, session.height, session.wanted);
+    }
+
+    /* ----- озвучка та джерело під час перегляду ----- */
+
+    // кнопка «Озвучка» в панелі плеєра: Lampa будує меню з data.voiceovers
+    function voiceMenu(record) {
+        if (record.item.variants.length < 2 || !Lampa.PlayerVideo) return;
+
+        record.video.voiceovers = record.item.variants.map(function (variant) {
+            return {
+                name: variant.voice,
+                label: variant.sourceLabel,
+                ignore_translate: true,
+                variant: variant,
+                onSelect: function () { switchTo(variant); }
+            };
+        });
+        markSelected(record);
+    }
+
+    function markSelected(record) {
+        (record.video.voiceovers || []).forEach(function (option) {
+            option.selected = option.enabled = option.variant === record.variant;
+        });
+    }
+
+    // відео з нашої черги, яке зараз у плеєрі
+    function playingNow() {
+        var data = session && Lampa.Player.opened() && Lampa.Player.playdata();
+        if (!data || data.familyRun !== session.run) return null;
+
+        return { data: data, record: session.records[data.familyIndex] };
+    }
+
+    function switchTo(variant) {
+        var now = playingNow();
+        if (!now) return;
+
+        var record = now.record, data = now.data;
+
+        if (swap) {
+            markSelected(record);
+            return Lampa.Noty.show('Зачекайте, перемикання ще триває');
+        }
+        if (variant === record.variant) return;
+
+        var element = Lampa.PlayerVideo.video();
+        var job = swap = {
+            data: data,
+            record: record,
+            from: record.variant,
+            fromUrl: data.url,
+            to: variant,
+            // поки відео не стартувало, позиція нульова: тоді беремо збережену
+            position: (element && element.currentTime) || data.timeline.time || 0,
+            paused: Boolean(element && element.paused && element.currentTime),
+            back: false,
+            attempt: 0,
+            timer: 0
+        };
+
+        resolve(variant, function (url, error, stream) {
+            if (swap !== job) return;
+
+            if (!url) {
+                swap = null;
+                noteSource(variant, false);
+                markSelected(record);
+                return Lampa.Noty.show(variant.voice + ': ' + error);
+            }
+            qualities(url, function (list) {
+                if (swap === job) startStream(pickQuality(list, session.height, url), stream.subtitles || variant.subtitles);
+            }, stream.qualityMap);
+        });
+    }
+
+    // підставляє інший потік, не закриваючи плеєр
+    function startStream(url, subtitles) {
+        var job = swap;
+        var attempt = ++job.attempt;
+        var address = job.record.mark(url);
+
+        // поки новий потік не на місці, Lampa не має записувати нульову позицію
+        job.data.timeline.waiting_for_user = true;
+        job.data.timeline.continued = true;
+
+        job.data.url = job.record.video.url = address;
+        if (Lampa.PlayerPlaylist && Lampa.PlayerPlaylist.url) Lampa.PlayerPlaylist.url(address);
+
+        job.since = Date.now();
+        clearTimeout(job.timer);
+        job.timer = setTimeout(function () { streamFailed(job, attempt); }, SWITCH_TIMEOUT);
+
+        Lampa.PlayerVideo.destroy(true);
+        Lampa.PlayerVideo.url(address, true);
+        if (Lampa.Player.subtitles) Lampa.Player.subtitles(subtitles || []);
+    }
+
+    function streamReady() {
+        var job = swap;
+        if (Lampa.Player.playdata() !== job.data) return cancelSwap();
+
+        clearTimeout(job.timer);
+        swap = null;
+
+        Lampa.PlayerVideo.to(Math.max(0, job.position - 1));
+        if (job.paused) Lampa.PlayerVideo.pause();
+        job.data.timeline.waiting_for_user = false;
+
+        if (job.back) return;
+
+        noteSource(job.to, true, Date.now() - job.since);
+        adopt(job.record, job.to);
+    }
+
+    // не стартував вчасно або з помилкою: один раз повертаємось на попередній, далі не пробуємо
+    function streamFailed(job, attempt) {
+        if (swap !== job || job.attempt !== attempt) return;
+        if (Lampa.Player.playdata() !== job.data) return cancelSwap();
+
+        if (job.back) {
+            cancelSwap();
+            return Lampa.Noty.show('Не вдалося відновити відтворення, відкрийте серію ще раз');
+        }
+
+        job.back = true;
+        noteSource(job.to, false);
+        markSelected(job.record);
+        Lampa.Noty.show(job.to.voice + ' (' + job.to.sourceLabel + ') не запускається, повертаємо попередню');
+        startStream(job.fromUrl, job.from.subtitles);
+    }
+
+    // плеєр пішов далі або закрився, поки перемикали: черга лишається зі старим варіантом
+    function cancelSwap() {
+        if (!swap) return;
+
+        clearTimeout(swap.timer);
+        swap.data.timeline.waiting_for_user = false;
+        swap.record.video.url = swap.record.mark(swap.fromUrl);
+        markSelected(swap.record);
+        swap = null;
+    }
+
+    // після вдалого перемикання решта черги переходить на ту саму озвучку й джерело
+    function adopt(record, variant) {
+        record.variant = variant;
+        markSelected(record);
+
+        chosen.voice = variant.voice;
+        if (chosen.source !== ANY) chosen.source = variant.sourceId;
+        Lampa.Storage.set(store, chosen);
+        redraw = true;
+
+        session.records.forEach(function (other) {
+            if (other === record) return;
+
+            // немає в цьому джерелі: та сама озвучка з іншого; немає озвучки: серія лишається зі своєю
+            var next = pick(other.item.variants, chosen.source, chosen.voice) || pick(other.item.variants, ANY, chosen.voice);
+            if (!next || next === other.variant) return;
+
+            var ready = '';
+            if (DataSource.isInstant()) {
+                resolve(next, function (url) { ready = url; });
+                if (!ready) return;     // зіпсоване посилання не підставляємо
+            }
+            other.variant = next;
+            markSelected(other);
+            setAddress(other, ready);
+        });
     }
 
     /* ----- події Lampa ----- */
@@ -1166,11 +1570,64 @@ function Screen(object) {
     }
 
     function onStart(data) {
-        if (alive && series && data && data.family === uid) playing = data.season + 'x' + data.episode;
+        if (swap && data !== swap.data) cancelSwap();
+        starting = null;
+
+        if (!alive || !data || data.family !== uid) return;
+        if (series) playing = data.season + 'x' + data.episode;
+
+        var record = session && session.records[data.familyIndex];
+        if (record) starting = { data: data, variant: record.variant, at: Date.now() };
+    }
+
+    function onCanPlay() {
+        if (swap) {
+            if (swap.since) streamReady();
+        }
+        else if (starting && Lampa.Player.playdata() === starting.data) {
+            noteSource(starting.variant, true, Date.now() - starting.at);
+            starting = null;
+        }
+    }
+
+    function onVideoError(error) {
+        if (!error || !error.fatal) return;
+
+        if (swap) {
+            // пауза, щоб Lampa встигла обробити помилку, перш ніж міняти потік
+            var job = swap, attempt = job.attempt;
+            if (job.since) setTimeout(function () { streamFailed(job, attempt); }, 0);
+        }
+        else if (starting && Lampa.Player.playdata() === starting.data) {
+            noteSource(starting.variant, false);
+            starting = null;
+        }
+    }
+
+    function onPlayerClose() {
+        cancelSwap();
+        starting = null;
+        returnFocus();
     }
 
     function onExternal(data) {
         if (alive && data && data.family === uid) outside = true;
+    }
+
+    // остання серія грала з іншого джерела чи озвучки: відкриваємо вкладки, де вона є
+    function showPlayed(wanted) {
+        var records = session ? session.records : [];
+
+        for (var i = 0; i < records.length; i++) {
+            if (key(records[i].item) !== wanted) continue;
+
+            chosen.voice = records[i].variant.voice;
+            if (chosen.source !== ANY) chosen.source = records[i].variant.sourceId;
+            Lampa.Storage.set(store, chosen);
+            draw();
+            return focusEpisode(wanted);
+        }
+        return false;
     }
 
     // після плеєра фокус стає на останню серію, навіть якщо черга пішла далі
@@ -1179,11 +1636,15 @@ function Screen(object) {
 
         // пауза, бо під час перемикання серій плеєр закривається й одразу відкривається знову
         focusTimer = setTimeout(function () {
-            if (!alive || !playing || Lampa.Player.opened()) return;
+            if (!alive || Lampa.Player.opened() || (!playing && !redraw)) return;
 
-            var found = focusEpisode(playing);
+            var changed = redraw;
+            if (redraw) draw();
+
+            var found = playing && (focusEpisode(playing) || showPlayed(playing));
+            redraw = false;
             playing = '';
-            if (found && Lampa.Controller.enabled().name === 'content') self.start();
+            if ((found || changed) && Lampa.Controller.enabled().name === 'content') self.start();
         }, 300);
     }
 
@@ -1208,8 +1669,12 @@ function Screen(object) {
 
         Lampa.Timeline.listener.follow('update', onTimeline);
         Lampa.Player.listener.follow('start', onStart);
-        Lampa.Player.listener.follow('destroy', returnFocus);
+        Lampa.Player.listener.follow('destroy', onPlayerClose);
         Lampa.Player.listener.follow('external', onExternal);
+        if (Lampa.PlayerVideo) {
+            Lampa.PlayerVideo.listener.follow('canplay', onCanPlay);
+            Lampa.PlayerVideo.listener.follow('error', onVideoError);
+        }
 
         complete(function () {
             var names = null, waiting = false;
@@ -1273,8 +1738,13 @@ function Screen(object) {
         clearTimeout(focusTimer);
         unfollow(Lampa.Timeline.listener, 'update', onTimeline);
         unfollow(Lampa.Player.listener, 'start', onStart);
-        unfollow(Lampa.Player.listener, 'destroy', returnFocus);
+        unfollow(Lampa.Player.listener, 'destroy', onPlayerClose);
         unfollow(Lampa.Player.listener, 'external', onExternal);
+        if (Lampa.PlayerVideo) {
+            unfollow(Lampa.PlayerVideo.listener, 'canplay', onCanPlay);
+            unfollow(Lampa.PlayerVideo.listener, 'error', onVideoError);
+        }
+        cancelSwap();
         scroll.destroy();
         html.remove();
     };
